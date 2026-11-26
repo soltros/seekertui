@@ -1,0 +1,30 @@
+[package]
+name = "seekertui"
+version = "0.1.0"
+edition = "2021"
+description = "A social-free Soulseek TUI built with Ratatui and slskd"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+keywords = ["soulseek", "tui", "ratatui", "file-sharing"]
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "seekertui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+directories = "6"
+ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
