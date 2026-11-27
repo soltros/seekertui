@@ -51,7 +51,7 @@ seekertui creates and reads `config.json` automatically. It stores the slskd URL
 | `Enter` | Search, or queue marked results/current result |
 | `f` | Queue visible matches in the selected peer folder |
 | `1`–`4` / `Tab` | Switch sections; Setup is hidden while connected |
-| `r` | Refresh connection or transfer list |
+| `r` | Refresh outside Search; in Search it types `r` |
 | `?` | Help |
 | `Esc` | Clear search / close help |
 | `q` | Quit |

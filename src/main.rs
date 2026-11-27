@@ -321,7 +321,8 @@ fn draw(f:&mut Frame,app:&App) {
     let state=if app.busy{"working"}else if app.connected{"online"}else{"offline"};
     let action=if app.tab==Tab::Search{"[Enter] search / queue  [Space] mark  [a] all  [f] queue folder"}else{"[Enter] select"};
     let sections=if app.connected{"[1-4] sections"}else{"[1-5] sections"};
-    let footer=Line::from(vec![Span::styled(format!(" {state} "),Style::default().fg(if app.connected{Color::Green}else{Color::Red})),Span::raw(format!("{}   {sections}  [/] search  {action}  [r] refresh  [?] help  [q] quit",app.status))]); f.render_widget(Paragraph::new(footer),chunks[2]);
+    let refresh_key=if app.tab==Tab::Search{"[r] text"}else{"[r] refresh"};
+    let footer=Line::from(vec![Span::styled(format!(" {state} "),Style::default().fg(if app.connected{Color::Green}else{Color::Red})),Span::raw(format!("{}   {sections}  [/] search  {action}  {refresh_key}  [?] help  [q] quit",app.status))]); f.render_widget(Paragraph::new(footer),chunks[2]);
     if app.help {let area=centered(f.area(),68,19); f.render_widget(Clear,area); f.render_widget(Paragraph::new("Keyboard help\n\n1–4 / Tab   Switch section\n/             Focus search\nEnter         Search / queue checked or current file\nSpace         Check or uncheck selected result\na             Check all results\nf             Queue matching files in selected folder\n↑ / ↓         Select a result\nr             Refresh current view\nEsc           Clear input or close help\n?             Toggle help\nq             Quit\n\nThe interface has no social features.").block(Block::default().title(" Help ").borders(Borders::ALL)).wrap(Wrap{trim:false}),area);}
 }
 fn draw_setup(f:&mut Frame,app:&App,area:Rect) {
@@ -408,7 +409,7 @@ async fn run(t:&mut Terminal<CrosstermBackend<io::Stdout>>,app:&mut App)->Result
                 KeyCode::Char('/') if app.tab!=Tab::Setup=>{app.tab=Tab::Search;},
                 KeyCode::Char('1') if app.connected=>app.tab=Tab::Search,KeyCode::Char('2') if app.connected=>app.tab=Tab::Downloads,KeyCode::Char('3') if app.connected=>app.tab=Tab::Uploads,KeyCode::Char('4') if app.connected=>app.tab=Tab::Shares,
                 KeyCode::Char('1') if app.tab!=Tab::Setup && !app.connected=>app.tab=Tab::Setup,KeyCode::Char('2') if app.tab!=Tab::Setup=>app.tab=Tab::Search,KeyCode::Char('3') if app.tab!=Tab::Setup=>app.tab=Tab::Downloads,KeyCode::Char('4') if app.tab!=Tab::Setup=>app.tab=Tab::Uploads,KeyCode::Char('5') if app.tab!=Tab::Setup && !app.connected=>app.tab=Tab::Shares,
-                KeyCode::Char('r') if app.tab!=Tab::Setup=>app.refresh().await,
+                KeyCode::Char('r') if app.tab!=Tab::Setup && app.tab!=Tab::Search=>app.refresh().await,
                 KeyCode::Char(' ') if app.tab==Tab::Search && !app.hits.is_empty()=>{if !app.selected_results.insert(app.selected){app.selected_results.remove(&app.selected);}},
                 KeyCode::Char('a') if app.tab==Tab::Search && !app.hits.is_empty()=>app.selected_results=(0..app.hits.len()).collect(),
                 KeyCode::Char('f') if app.tab==Tab::Search && !app.hits.is_empty()=>app.download_folder().await,
