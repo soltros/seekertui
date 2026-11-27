@@ -118,13 +118,20 @@ impl App {
     }
     async fn refresh(&mut self) {
         self.busy = true;
-        let connected = self.api("/application").send().await.map(|r| r.status().is_success()).unwrap_or(false);
+        let (connected,connection_error)=match self.api("/application").send().await {
+            Ok(response) if response.status().is_success()=>(true,String::new()),
+            Ok(response) if response.status()==reqwest::StatusCode::UNAUTHORIZED=>(false,"slskd is reachable, but rejected the API key (HTTP 401). Check the key in config.json against the key configured in slskd.".into()),
+            Ok(response) if response.status()==reqwest::StatusCode::FORBIDDEN=>(false,"slskd is reachable, but denied this API key (HTTP 403). Check that the key has permission to access the API.".into()),
+            Ok(response) if response.status()==reqwest::StatusCode::NOT_FOUND=>(false,"slskd responded with HTTP 404. Check that the URL points to the slskd web/API port (usually 5030).".into()),
+            Ok(response)=>(false,format!("slskd responded with HTTP {} while checking its API.",response.status())),
+            Err(e)=>(false,format!("Could not connect to slskd at {}: {e}",self.config.url)),
+        };
         self.connected = connected;
         if connected {
             if self.tab == Tab::Setup { self.tab=Tab::Search; }
             let transfers_ok=if self.tab == Tab::Downloads {self.load_transfers(false).await} else if self.tab == Tab::Uploads {self.load_transfers(true).await} else {true};
             if transfers_ok {self.status = "Connected to slskd".into();}
-        } else { self.status = "Can't reach slskd. Check connection settings and API key.".into(); }
+        } else { self.status = connection_error; }
         self.busy = false;
     }
     async fn download_selected(&mut self) {
