@@ -10,11 +10,24 @@ Build and launch the TUI:
 cargo run --release
 ```
 
-On first launch, the **Setup** tab walks you through connecting. You need a running [slskd](https://slskd.org/) instance. Install it on this PC or use an instance already running on your network, then configure your Soulseek login and share folders in its web interface. Create an API key there and enter the slskd URL and key in seekertui. The app checks the connection when you save.
+On first launch, the **Setup** tab offers two paths:
 
-slskd provides downloads for Windows, macOS, and Linux, plus Docker for systems where you prefer containers. Its setup instructions are at [slskd.org](https://slskd.org/). Once slskd is configured, seekertui works the same way on each platform.
+- Press `d` to create a local slskd container with Docker. Enter your Soulseek login and choose shared/download folders; seekertui generates and saves the API key for you.
+- Press `e` to connect to an existing [slskd](https://slskd.org/) instance. Enter its URL and API key.
+
+Local setup requires Docker Desktop or Docker Engine to be installed and running. It creates a `seekertui-slskd` container and configures the API key automatically. slskd provides native downloads for Windows, macOS, and Linux at [slskd.org](https://slskd.org/) if you prefer to install it separately. seekertui works the same way on each platform.
+
+To install seekertui from a source checkout on Linux or macOS:
+
+```sh
+./install.sh
+```
+
+This builds the release binary and installs it to `~/.local/bin`. Use `./install.sh --prefix DIR` to choose a different prefix, or `./install.sh --offline` to build without accessing crates.io. The script requires Rust/Cargo; local slskd setup is available in the app and requires Docker.
 
 You can also pass `--url` and `--api-key` at launch, or set `SLSKD_URL` and `SLSKD_API_KEY`. Values are saved in the user config directory at `seekertui/config.json`; the file is owner-only on Unix because it contains the API key.
+
+seekertui creates and reads `config.json` automatically. It stores the slskd URL and API key plus local setup values (Soulseek login and folder paths), so setup survives restarts. On Linux/macOS the file is under `~/.config/seekertui/config.json`; edit it while seekertui is closed if needed. The local slskd YAML and Docker data are under `~/.local/share/seekertui/slskd/`.
 
 ## Controls
 
@@ -23,8 +36,11 @@ You can also pass `--url` and `--api-key` at launch, or set `SLSKD_URL` and `SLS
 | `/` | Focus the search field |
 | Type, then `Enter` | Search Soulseek |
 | `↑` / `↓` | Select a result |
-| `Enter` | Queue selected result |
-| `1`–`5` / `Tab` | Setup, Search, Downloads, Uploads, Shares |
+| `Space` | Mark/unmark a result for batch queueing |
+| `a` | Mark all visible results |
+| `Enter` | Search, or queue marked results/current result |
+| `f` | Queue visible matches in the selected peer folder |
+| `1`–`4` / `Tab` | Switch sections; Setup is hidden while connected |
 | `r` | Refresh connection or transfer list |
 | `?` | Help |
 | `Esc` | Clear search / close help |

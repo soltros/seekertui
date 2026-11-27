@@ -4,7 +4,9 @@ use crossterm::{event::{self, Event, KeyCode, KeyEventKind}, execute, terminal::
 use ratatui::{backend::CrosstermBackend, layout::{Constraint, Direction, Layout, Rect}, style::{Color, Modifier, Style}, text::{Line, Span}, widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Tabs, Wrap}, Frame, Terminal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs, io, path::PathBuf, time::Duration};
+use std::{collections::BTreeSet, fs, io, path::PathBuf, process::Stdio, time::Duration};
+use tokio::process::Command;
+use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(name="seekertui", version, about="A social-free Soulseek file sharing TUI")]
@@ -18,18 +20,32 @@ struct Args {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Config { url: String, api_key: String }
+#[serde(default)]
+struct Config {
+    url: String,
+    api_key: String,
+    soulseek_username: String,
+    soulseek_password: String,
+    share_directory: String,
+    download_directory: String,
+}
+impl Default for Config {
+    fn default() -> Self { Self { url:"http://127.0.0.1:5030".into(), api_key:String::new(), soulseek_username:String::new(), soulseek_password:String::new(), share_directory:String::new(), download_directory:String::new() } }
+}
 
 #[derive(Clone)]
-struct SearchHit { user: String, path: String, size: u64, bitrate: String, length: String, search_id: String }
+struct SearchHit { user: String, path: String, size: u64, bitrate: String, length: String }
 #[derive(Clone)]
-struct Transfer { user: String, path: String, size: u64, state: String, percent: String, direction: String }
+struct Transfer { user: String, path: String, size: u64, state: String, percent: String }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab { Setup, Search, Downloads, Uploads, Shares }
 struct App {
     tab: Tab, input: String, hits: Vec<SearchHit>, downloads: Vec<Transfer>, uploads: Vec<Transfer>, selected: usize,
-    status: String, busy: bool, help: bool, connected: bool, config: Config, client: reqwest::Client, setup_field: usize,
+    status: String, busy: bool, help: bool, connected: bool, config: Config, client: reqwest::Client,
+    setup_mode: u8, setup_field: usize, setup_task: Option<tokio::task::JoinHandle<Result<String>>>,
+    search_task: Option<tokio::task::JoinHandle<Result<(String, Vec<SearchHit>)>>>,
+    selected_results: BTreeSet<usize>,
 }
 
 fn config_path() -> Result<PathBuf> {
@@ -40,7 +56,7 @@ fn config_path() -> Result<PathBuf> {
 fn read_config() -> Result<Config> {
     let path = config_path()?;
     if path.exists() { return Ok(serde_json::from_slice(&fs::read(path)?)?); }
-    Ok(Config { url: "http://127.0.0.1:5030".into(), api_key: String::new() })
+    Ok(Config::default())
 }
 fn save_config(c: &Config) -> Result<()> {
     let path = config_path()?;
@@ -58,8 +74,71 @@ impl App {
             .header("X-API-Key", &self.config.api_key)
     }
     async fn request(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
-        let url = format!("{}/api/v0{}", self.config.url.trim_end_matches('/'), path);
-        let mut req = self.client.request(method, url).header("X-API-Key", &self.config.api_key);
+        api_request(&self.client,&self.config.url,&self.config.api_key,method,path,body).await
+    }
+    fn begin_search(&mut self) {
+        let query=self.input.trim().to_owned();
+        if query.is_empty() || self.busy { return; }
+        self.hits.clear();self.selected=0;self.busy=true;self.status=format!("Searching for {query}…");
+        let client=self.client.clone();let url=self.config.url.clone();let key=self.config.api_key.clone();
+        self.search_task=Some(tokio::spawn(async move { perform_search(client,url,key,query).await }));
+    }
+    async fn poll_search(&mut self) {
+        if !self.search_task.as_ref().is_some_and(|task|task.is_finished()) { return; }
+        let task=self.search_task.take().unwrap();
+        match task.await.unwrap_or_else(|e|Err(anyhow!("Search task failed: {e}"))) {
+            Ok((query,hits))=>{self.hits=hits;self.selected=0;self.status=format!("{} result(s) for {query}",self.hits.len());}
+            Err(e)=>self.status=format!("Search failed: {e}"),
+        }
+        self.busy=false;
+    }
+    async fn refresh(&mut self) {
+        self.busy = true;
+        let connected = self.api("/application").send().await.map(|r| r.status().is_success()).unwrap_or(false);
+        self.connected = connected;
+        if connected {
+            if self.tab == Tab::Setup { self.tab=Tab::Search; }
+            if self.tab == Tab::Downloads { self.load_transfers(false).await; }
+            if self.tab == Tab::Uploads { self.load_transfers(true).await; }
+            self.status = "Connected to slskd".into();
+        } else { self.status = "Can't reach slskd. Check connection settings and API key.".into(); }
+        self.busy = false;
+    }
+    async fn download_selected(&mut self) {
+        let indexes:Vec<usize>=if self.selected_results.is_empty(){vec![self.selected]}else{self.selected_results.iter().copied().collect()};
+        let hits:Vec<SearchHit>=indexes.into_iter().filter_map(|i|self.hits.get(i).cloned()).collect();
+        if hits.is_empty(){return;}
+        let mut groups:std::collections::BTreeMap<String,Vec<Value>>=std::collections::BTreeMap::new();
+        for hit in &hits {groups.entry(hit.user.clone()).or_default().push(json!({"filename":hit.path,"size":hit.size}));}
+        let total=hits.len();let mut queued=0usize;let mut errors=Vec::new();
+        for (user,files) in groups {
+            match self.request(reqwest::Method::POST,&format!("/transfers/downloads/{}",url_encode(&user)),Some(json!(files))).await {
+                Ok(_)=>queued+=files.len(),Err(e)=>errors.push(format!("{user}: {e}")),
+            }
+        }
+        self.selected_results.clear();
+        self.status=if errors.is_empty(){format!("Queued {queued} file(s)")}else{format!("Queued {queued}/{total}; {}",errors.join("; "))};
+        if queued>0 {self.load_transfers(false).await;}
+    }
+    async fn download_folder(&mut self) {
+        let Some(hit)=self.hits.get(self.selected) else{return};
+        let user=hit.user.clone();let folder=remote_parent(&hit.path).to_owned();
+        let indexes:Vec<usize>=self.hits.iter().enumerate().filter_map(|(i,h)|(h.user==user&&remote_parent(&h.path)==folder).then_some(i)).collect();
+        if indexes.is_empty(){return;}
+        self.selected_results=indexes.into_iter().collect();
+        self.download_selected().await;
+    }
+    async fn load_transfers(&mut self, upload: bool) {
+        let path = if upload { "/transfers/uploads" } else { "/transfers/downloads" };
+        match self.request(reqwest::Method::GET, path, None).await {
+            Ok(v) => { let rows = parse_transfers(&v); if upload {self.uploads=rows} else {self.downloads=rows}; }
+            Err(e) => self.status = format!("Transfer list unavailable: {e}"),
+        }
+    }
+}
+async fn api_request(client:&reqwest::Client,base:&str,key:&str,method:reqwest::Method,path:&str,body:Option<Value>)->Result<Value>{
+        let url = format!("{}/api/v0{}", base.trim_end_matches('/'), path);
+        let mut req = client.request(method, url).header("X-API-Key", key);
         if let Some(v) = body { req = req.json(&v); }
         let resp = req.send().await.context("Could not reach slskd")?;
         let status = resp.status();
@@ -67,76 +146,170 @@ impl App {
         if !status.is_success() { return Err(anyhow!("slskd returned {status}: {}", String::from_utf8_lossy(&bytes))); }
         if bytes.is_empty() { return Ok(Value::Null); }
         Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+async fn perform_search(client:reqwest::Client,url:String,key:String,query:String)->Result<(String,Vec<SearchHit>)>{
+    let id=Uuid::new_v4().to_string();
+    api_request(&client,&url,&key,reqwest::Method::POST,"/searches",Some(json!({"id":id,"searchText":query,"fileLimit":1000,"responseLimit":100,"filterResponses":true,"searchTimeout":15000}))).await?;
+    let mut hits=Vec::new();
+    for _ in 0..16 {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let responses=api_request(&client,&url,&key,reqwest::Method::GET,&format!("/searches/{id}/responses"),None).await?;
+        hits=parse_hits(&responses);
+        let state=api_request(&client,&url,&key,reqwest::Method::GET,&format!("/searches/{id}"),None).await.unwrap_or(Value::Null);
+        let state=state.get("state").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        if state.contains("complete") || state.contains("timedout") || state.contains("failed") { break; }
     }
-    async fn refresh(&mut self) {
-        self.busy = true;
-        let connected = self.api("/application").send().await.map(|r| r.status().is_success()).unwrap_or(false);
-        self.connected = connected;
-        if connected {
-            if self.tab == Tab::Downloads { self.load_transfers(false).await; }
-            if self.tab == Tab::Uploads { self.load_transfers(true).await; }
-            self.status = "Connected to slskd".into();
-        } else { self.status = "Can't reach slskd. Check connection settings and API key.".into(); }
-        self.busy = false;
-    }
-    async fn search(&mut self) {
-        let q = self.input.trim().to_owned(); if q.is_empty() { return; }
-        self.busy = true; self.hits.clear();
-        let res = self.request(reqwest::Method::POST, "/searches", Some(json!({"searchText":q,"fileLimit":500,"responseLimit":100,"searchTimeout":10000}))).await;
-        let id = res.ok().and_then(|v| v.get("id").or_else(|| v.get("searchId")).and_then(Value::as_str).map(str::to_owned));
-        if let Some(id) = id {
-            self.status = format!("Searching for {q}…");
-            // Poll a few times; slskd aggregates peer responses asynchronously.
-            for _ in 0..6 {
-                tokio::time::sleep(Duration::from_millis(900)).await;
-                if let Ok(v) = self.request(reqwest::Method::GET, &format!("/searches/{id}"), None).await {
-                    self.hits = parse_hits(&v, &id);
-                    if !self.hits.is_empty() { break; }
-                }
-            }
-            self.status = format!("{} result(s) for {q}", self.hits.len());
-        } else { self.status = "Search failed. Verify slskd and its API key.".into(); }
-        self.busy = false; self.selected = 0;
-    }
-    async fn download_selected(&mut self) {
-        let Some(hit) = self.hits.get(self.selected).cloned() else { return; };
-        let res = self.request(reqwest::Method::POST, &format!("/transfers/downloads/{}", url_encode(&hit.user)), Some(json!([{"filename":hit.path}]))).await;
-        self.status = if res.is_ok() { format!("Queued {}", hit.path) } else { "Could not queue download; check the slskd API version.".into() };
-    }
-    async fn load_transfers(&mut self, upload: bool) {
-        let path = if upload { "/transfers/uploads" } else { "/transfers/downloads" };
-        match self.request(reqwest::Method::GET, path, None).await {
-            Ok(v) => { let rows = parse_transfers(&v, if upload {"Upload"} else {"Download"}); if upload {self.uploads=rows} else {self.downloads=rows}; }
-            Err(e) => self.status = format!("Transfer list unavailable: {e}"),
+    Ok((query,hits))
+}
+impl App {
+    fn setup_value_mut(&mut self) -> &mut String {
+        match (self.setup_mode, self.setup_field) {
+            (1, 0) => &mut self.config.url,
+            (1, _) => &mut self.config.api_key,
+            (2, 0) => &mut self.config.soulseek_username,
+            (2, 1) => &mut self.config.soulseek_password,
+            (2, 2) => &mut self.config.share_directory,
+            (2, _) => &mut self.config.download_directory,
+            _ => &mut self.config.url,
         }
     }
+    fn start_local_slskd(&mut self) {
+        if self.busy { return; }
+        self.busy = true;
+        self.status = "Starting slskd; first setup may download its container…".into();
+        if let Err(e)=save_config(&self.config) { self.busy=false;self.status=format!("Could not save config.json: {e}");return; }
+        let user=self.config.soulseek_username.clone();
+        let password=self.config.soulseek_password.clone();
+        let share_dir=self.config.share_directory.clone();
+        let download_dir=self.config.download_directory.clone();
+        self.setup_task=Some(tokio::spawn(async move { prepare_local_slskd(&user,&password,&share_dir,&download_dir).await }));
+    }
+    async fn poll_local_setup(&mut self) {
+        if !self.setup_task.as_ref().is_some_and(|task|task.is_finished()) { return; }
+        let task=self.setup_task.take().unwrap();
+        let result=task.await.unwrap_or_else(|e|Err(anyhow!("Local setup task failed: {e}")));
+        match result {
+            Ok(key) => {
+                self.config.url = "http://127.0.0.1:5030".into();
+                self.config.api_key = key;
+                if let Err(e) = save_config(&self.config) {
+                    self.status = format!("slskd started, but seekertui could not save its key: {e}");
+                } else {
+                    self.status = "slskd started; checking connection…".into();
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    self.refresh().await;
+                }
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+        self.busy = false;
+    }
 }
+async fn prepare_local_slskd(user:&str,password:&str,share_dir:&str,download_dir:&str) -> Result<String> {
+        let data = directories::ProjectDirs::from("org", "seekertui", "seekertui")
+            .context("cannot locate data directory")?.data_dir().join("slskd");
+        fs::create_dir_all(&data)?;
+        let key_file=data.join("seekertui-api-key");
+        let existing_key=fs::read_to_string(&key_file).ok().map(|s|s.trim().to_owned()).filter(|s|!s.is_empty())
+            .or_else(||read_generated_key(&data.join("slskd.yml")));
+        let inspect=Command::new("docker").args(["inspect","--format","{{.State.Running}}","seekertui-slskd"]).output().await
+            .context("Docker was not found. Install and start Docker Desktop or Docker Engine, then retry.")?;
+        if inspect.status.success() {
+            let key=existing_key.ok_or_else(||anyhow!("Found the existing slskd container but could not recover its API key from config. See {}",data.join("slskd.yml").display()))?;
+            let running=String::from_utf8_lossy(&inspect.stdout).trim()=="true";
+            if !running {
+                let output=Command::new("docker").args(["start","seekertui-slskd"]).output().await?;
+                if !output.status.success(){return Err(anyhow!("Could not start the existing slskd container: {}",String::from_utf8_lossy(&output.stderr).trim()));}
+            }
+            if !key_file.exists(){fs::write(&key_file,&key)?;}
+            #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;fs::set_permissions(&key_file,fs::Permissions::from_mode(0o600))?;}
+            return Ok(key);
+        }
+        if user.trim().is_empty() || password.is_empty() { return Err(anyhow!("Enter your Soulseek username and password first.")); }
+        let share = std::fs::canonicalize(share_dir.trim()).with_context(|| format!("Shared folder does not exist: {}", share_dir))?;
+        if !share.is_dir() { return Err(anyhow!("The shared path must be a folder.")); }
+        let downloads = if download_dir.trim().is_empty() { data.join("downloads") } else { PathBuf::from(download_dir.trim()) };
+        fs::create_dir_all(&downloads)?;
+        let downloads = fs::canonicalize(downloads)?;
+        let key=if let Some(key)=existing_key {key} else {
+            let mut random = [0u8; 32];
+            getrandom::getrandom(&mut random).map_err(|e| anyhow!("could not generate a random API key: {e}"))?;
+            random.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        fs::write(&key_file,&key)?;
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;fs::set_permissions(&key_file,fs::Permissions::from_mode(0o600))?;}
+        let config = format!(
+            "soulseek:\n  username: \"{}\"\n  password: \"{}\"\ndirectories:\n  incomplete: /app/incomplete\n  downloads: /downloads\nshares:\n  directories:\n    - /shares\nweb:\n  authentication:\n    api_keys:\n      seekertui:\n        key: \"{}\"\n        role: Administrator\n",
+            yaml_quote(user), yaml_quote(password), key
+        );
+        fs::write(data.join("slskd.yml"), config)?;
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(data.join("slskd.yml"), fs::Permissions::from_mode(0o600))?;
+        }
+        let data = fs::canonicalize(data)?;
+        let share_mount = format!("type=bind,source={},target=/shares,readonly", share.display());
+        let download_mount = format!("type=bind,source={},target=/downloads", downloads.display());
+        let data_mount = format!("type=bind,source={},target=/app", data.display());
+        let output = Command::new("docker")
+            .args(["run", "-d", "--name", "seekertui-slskd", "--restart", "unless-stopped",
+                "-p", "5030:5030", "-p", "50300:50300", "--mount", &data_mount,
+                "--mount", &download_mount, "--mount", &share_mount, "slskd/slskd:latest"])
+            .stdin(Stdio::null()).output().await
+            .context("Docker was not found. Install and start Docker Desktop or Docker Engine, then retry.")?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            if err.contains("already in use") || err.contains("already exists") {
+                let start=Command::new("docker").args(["start","seekertui-slskd"]).output().await?;
+                if start.status.success(){return Ok(key);}
+                return Err(anyhow!("The existing slskd container could not start: {}",String::from_utf8_lossy(&start.stderr).trim()));
+            }
+            return Err(anyhow!("Could not start slskd in Docker: {err}"));
+        }
+        Ok(key)
+}
+fn read_generated_key(path:&std::path::Path)->Option<String>{
+    let text=fs::read_to_string(path).ok()?;
+    let mut in_api_keys=false;
+    for line in text.lines(){
+        if line.trim()=="api_keys:" {in_api_keys=true;continue;}
+        if in_api_keys && line.starts_with("        key:") {return Some(line.trim().trim_start_matches("key:").trim().trim_matches('"').to_owned());}
+    }
+    None
+}
+fn yaml_quote(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r") }
 fn url_encode(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect() }
+fn remote_parent(path:&str)->&str { path.rfind(['/', '\\']).map(|i|&path[..i]).unwrap_or("") }
 fn values(v: &Value) -> Vec<&Value> {
     if let Some(a)=v.as_array(){return a.iter().collect()}
     for k in ["responses","files","items","transfers","downloads","uploads"] { if let Some(a)=v.get(k).and_then(Value::as_array){return a.iter().collect()} }
     Vec::new()
 }
-fn parse_hits(v: &Value, id: &str) -> Vec<SearchHit> {
+fn parse_hits(v: &Value) -> Vec<SearchHit> {
     let mut out=Vec::new();
-    let groups = v.get("responses").and_then(Value::as_array).cloned().unwrap_or_default();
-    for g in groups {
-        let user=g.get("username").or_else(||g.get("user")).and_then(Value::as_str).unwrap_or("?").to_owned();
-        let files=g.get("files").and_then(Value::as_array).cloned().unwrap_or_default();
-        for f in files { let path=f.get("filename").or_else(||f.get("path")).and_then(Value::as_str).unwrap_or("").to_owned(); if path.is_empty(){continue}
-            out.push(SearchHit{user:user.clone(),path,size:f.get("size").and_then(Value::as_u64).unwrap_or(0),bitrate:f.get("bitRate").or_else(||f.get("bitrate")).map(display_value).unwrap_or_default(),length:f.get("length").map(display_value).unwrap_or_default(),search_id:id.into()}); }
+    let groups:Vec<&Value>=if let Some(a)=v.as_array(){a.iter().collect()}else{v.get("responses").and_then(Value::as_array).map(|a|a.iter().collect()).unwrap_or_default()};
+    for group in groups {
+        let user=group.get("username").or_else(||group.get("user")).and_then(Value::as_str).unwrap_or("?").to_owned();
+        if let Some(files)=group.get("files").and_then(Value::as_array) {
+            for file in files {
+                let path=file.get("filename").or_else(||file.get("path")).and_then(Value::as_str).unwrap_or("").to_owned();
+                if path.is_empty(){continue;}
+                out.push(SearchHit{user:user.clone(),path,size:file.get("size").and_then(Value::as_u64).unwrap_or(0),bitrate:file.get("bitRate").or_else(||file.get("bitrate")).map(display_value).unwrap_or_default(),length:file.get("length").map(display_value).unwrap_or_default()});
+            }
+        } else if let Some(path)=group.get("filename").or_else(||group.get("path")).and_then(Value::as_str) {
+            out.push(SearchHit{user,path:path.into(),size:group.get("size").and_then(Value::as_u64).unwrap_or(0),bitrate:String::new(),length:String::new()});
+        }
     }
-    if out.is_empty() { for x in values(v) { let path=x.get("filename").or_else(||x.get("path")).and_then(Value::as_str).unwrap_or("").to_owned(); if path.is_empty(){continue} out.push(SearchHit{user:x.get("username").or_else(||x.get("user")).and_then(Value::as_str).unwrap_or("?").into(),path,size:x.get("size").and_then(Value::as_u64).unwrap_or(0),bitrate:String::new(),length:String::new(),search_id:id.into()}); } }
     out
 }
-fn parse_transfers(v:&Value,dir:&str)->Vec<Transfer>{ values(v).into_iter().map(|x|Transfer{user:x.get("username").or_else(||x.get("user")).and_then(Value::as_str).unwrap_or("?").into(),path:x.get("filename").or_else(||x.get("path")).and_then(Value::as_str).unwrap_or("?").into(),size:x.get("size").and_then(Value::as_u64).unwrap_or(0),state:x.get("state").or_else(||x.get("status")).map(display_value).unwrap_or_else(||"Queued".into()),percent:x.get("percentComplete").or_else(||x.get("percent")).map(display_value).unwrap_or_default(),direction:dir.into()}).collect() }
+fn parse_transfers(v:&Value)->Vec<Transfer>{ values(v).into_iter().map(|x|Transfer{user:x.get("username").or_else(||x.get("user")).and_then(Value::as_str).unwrap_or("?").into(),path:x.get("filename").or_else(||x.get("path")).and_then(Value::as_str).unwrap_or("?").into(),size:x.get("size").and_then(Value::as_u64).unwrap_or(0),state:x.get("state").or_else(||x.get("status")).map(display_value).unwrap_or_else(||"Queued".into()),percent:x.get("percentComplete").or_else(||x.get("percent")).map(display_value).unwrap_or_default()}).collect() }
 fn display_value(v:&Value)->String { v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string()) }
 fn human_size(n:u64)->String { if n==0{return "—".into()} let units=["B","KiB","MiB","GiB","TiB"]; let mut x=n as f64; let mut i=0; while x>=1024. && i<units.len()-1 {x/=1024.;i+=1} format!("{x:.1} {}",units[i]) }
 fn centered(area:Rect,w:u16,h:u16)->Rect { Rect{x:area.x.saturating_add(area.width.saturating_sub(w)/2),y:area.y.saturating_add(area.height.saturating_sub(h)/2),width:w.min(area.width),height:h.min(area.height)} }
 fn draw(f:&mut Frame,app:&App) {
     let chunks=Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(3),Constraint::Min(5),Constraint::Length(2)]).split(f.area());
-    let names=["Setup","Search","Downloads","Uploads","Shares"];
-    let selected=match app.tab {Tab::Setup=>0,Tab::Search=>1,Tab::Downloads=>2,Tab::Uploads=>3,Tab::Shares=>4};
+    let names:Vec<&str>=if app.connected{vec!["Search","Downloads","Uploads","Shares"]}else{vec!["Setup","Search","Downloads","Uploads","Shares"]};
+    let selected=match (app.connected,app.tab) {(false,Tab::Setup)=>0,(false,Tab::Search)=>1,(false,Tab::Downloads)=>2,(false,Tab::Uploads)=>3,(false,Tab::Shares)=>4,(true,Tab::Search)=>0,(true,Tab::Downloads)=>1,(true,Tab::Uploads)=>2,(true,Tab::Shares)=>3,(true,Tab::Setup)=>0};
     let tabs=Tabs::new(names.iter().map(|x|Line::from(*x))).select(selected).block(Block::default().borders(Borders::ALL).title(" SEEKERTUI ")).highlight_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)); f.render_widget(tabs,chunks[0]);
     match app.tab {
         Tab::Setup=>draw_setup(f,app,chunks[1]),
@@ -146,32 +319,45 @@ fn draw(f:&mut Frame,app:&App) {
         Tab::Shares=>{let text=vec![Line::from("Shares are configured and served by slskd."),Line::from("Use slskd's share roots to choose what you make available."),Line::from("This client does not expose chat, rooms, messaging, profiles, or user browsing.")]; f.render_widget(Paragraph::new(text).block(Block::default().borders(Borders::ALL).title(" Shared files ")).wrap(Wrap{trim:true}),chunks[1]);}
     }
     let state=if app.busy{"working"}else if app.connected{"online"}else{"offline"};
-    let footer=Line::from(vec![Span::styled(format!(" {state} "),Style::default().fg(if app.connected{Color::Green}else{Color::Red})),Span::raw(format!("{}   [1-5] sections  [/] search  [Enter] select  [r] refresh  [?] help  [q] quit",app.status))]); f.render_widget(Paragraph::new(footer),chunks[2]);
-    if app.help {let area=centered(f.area(),62,17); f.render_widget(Clear,area); f.render_widget(Paragraph::new("Keyboard help\n\n1–4 / Tab   Switch section\n/             Focus search\nEnter         Search / queue selected result\n↑ / ↓         Select result or transfer\nr             Refresh current view\nEsc           Clear input or close help\n?             Toggle help\nq             Quit\n\nThe interface has no social features.").block(Block::default().title(" Help ").borders(Borders::ALL)).wrap(Wrap{trim:false}),area);}
+    let action=if app.tab==Tab::Search{"[Enter] search / queue  [Space] mark  [a] all  [f] queue folder"}else{"[Enter] select"};
+    let sections=if app.connected{"[1-4] sections"}else{"[1-5] sections"};
+    let footer=Line::from(vec![Span::styled(format!(" {state} "),Style::default().fg(if app.connected{Color::Green}else{Color::Red})),Span::raw(format!("{}   {sections}  [/] search  {action}  [r] refresh  [?] help  [q] quit",app.status))]); f.render_widget(Paragraph::new(footer),chunks[2]);
+    if app.help {let area=centered(f.area(),68,19); f.render_widget(Clear,area); f.render_widget(Paragraph::new("Keyboard help\n\n1–4 / Tab   Switch section\n/             Focus search\nEnter         Search / queue checked or current file\nSpace         Check or uncheck selected result\na             Check all results\nf             Queue matching files in selected folder\n↑ / ↓         Select a result\nr             Refresh current view\nEsc           Clear input or close help\n?             Toggle help\nq             Quit\n\nThe interface has no social features.").block(Block::default().title(" Help ").borders(Borders::ALL)).wrap(Wrap{trim:false}),area);}
 }
 fn draw_setup(f:&mut Frame,app:&App,area:Rect) {
-    let lines=vec![
-        Line::from(Span::styled("One-time setup",Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
-        Line::from("1. Install and start slskd on this PC (or enter the address of one already running)."),
-        Line::from("   Setup guide and downloads: https://slskd.org/") ,
-        Line::from("2. Open slskd in your browser and configure your Soulseek login + shared folders."),
-        Line::from("3. Create an API key in slskd's settings, then paste it below."),
-        Line::from("4. Save and test. The key stays in this PC's private seekertui config."),
-        Line::from(""),
-        Line::from(format!("slskd URL:   {}{}",if app.setup_field==0{"> "}else{"  "},app.config.url)),
-        Line::from(format!("API key:     {}{}",if app.setup_field==1{"> "}else{"  "},if app.config.api_key.is_empty(){"(not set)".to_owned()}else{"•".repeat(app.config.api_key.len().min(32))})),
-        Line::from(""),
-        Line::from("Tab / ↑↓ switch field · type to edit · Backspace deletes · Enter saves and tests"),
-        Line::from("Use the Search tab when connection status says online."),
-    ];
+    let mut lines=vec![Line::from(Span::styled("Get connected",Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),Line::from("")];
+    match app.setup_mode {
+        0=>lines.extend([
+            Line::from("[d] Set up slskd on this PC (Docker; creates an API key for you)"),
+            Line::from("[e] Connect to slskd already running"),
+            Line::from("Choose one. No chat or social features are included."),
+        ]),
+        1=>{
+            lines.push(Line::from("Connect to slskd"));
+            lines.push(Line::from(format!("{} URL:     {}",if app.setup_field==0{">"}else{" "},app.config.url)));
+            let key=if app.config.api_key.is_empty(){"(paste API key)".to_owned()}else{"•".repeat(app.config.api_key.len().min(36))};
+            lines.push(Line::from(format!("{} API key: {key}",if app.setup_field==1{">"}else{" "})));
+            lines.push(Line::from("Find the key in slskd → Settings → General → API Keys."));
+            lines.push(Line::from("Tab or ↑↓ changes field · Enter saves and connects · Esc back"));
+        },
+        _=>{
+            lines.push(Line::from("Set up a local slskd container"));
+            lines.push(Line::from(format!("{} Soulseek username: {}",if app.setup_field==0{">"}else{" "},app.config.soulseek_username)));
+            lines.push(Line::from(format!("{} Soulseek password: {}",if app.setup_field==1{">"}else{" "},"•".repeat(app.config.soulseek_password.chars().count().min(36)))));
+            lines.push(Line::from(format!("{} Folder to share:    {}",if app.setup_field==2{">"}else{" "},app.config.share_directory)));
+            lines.push(Line::from(format!("{} Download folder:    {}",if app.setup_field==3{">"}else{" "},app.config.download_directory)));
+            lines.push(Line::from("Tab or ↑↓ changes field · Enter advances / starts setup · Esc back"));
+            lines.push(Line::from("Docker must be installed and running. Your shared folder is read-only."));
+        }
+    }
     f.render_widget(Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Getting started ")).wrap(Wrap{trim:false}),area);
 }
 fn draw_search(f:&mut Frame,app:&App,area:Rect) {
     let rows=Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(3),Constraint::Min(3)]).split(area);
-    f.render_widget(Paragraph::new(format!(" {}",app.input)).style(Style::default().fg(Color::White)).block(Block::default().borders(Borders::ALL).title(" Search Soulseek ")),rows[0]);
-    let header=Row::new(["User","File","Size","Bitrate","Length"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
-    let data=app.hits.iter().map(|h|Row::new(vec![Cell::from(h.user.clone()),Cell::from(h.path.clone()),Cell::from(human_size(h.size)),Cell::from(h.bitrate.clone()),Cell::from(h.length.clone())]));
-    let widths=[Constraint::Length(18),Constraint::Min(24),Constraint::Length(10),Constraint::Length(10),Constraint::Length(8)];
+    f.render_widget(Paragraph::new(format!(" {}",app.input)).style(Style::default().fg(Color::White)).block(Block::default().borders(Borders::ALL).title(" Search Soulseek · press Enter ")),rows[0]);
+    let header=Row::new(["Sel","User","File","Size","Bitrate","Length"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+    let data=app.hits.iter().enumerate().map(|(i,h)|Row::new(vec![Cell::from(if app.selected_results.contains(&i){"●"}else{" "}),Cell::from(h.user.clone()),Cell::from(h.path.clone()),Cell::from(human_size(h.size)),Cell::from(h.bitrate.clone()),Cell::from(h.length.clone())]));
+    let widths=[Constraint::Length(4),Constraint::Length(18),Constraint::Min(24),Constraint::Length(10),Constraint::Length(10),Constraint::Length(8)];
     let t=Table::new(data,widths).header(header).row_highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White)).block(Block::default().borders(Borders::ALL).title(format!(" Results ({}) ",app.hits.len())));
     let mut state=ratatui::widgets::TableState::default(); if !app.hits.is_empty(){state.select(Some(app.selected.min(app.hits.len()-1)));} f.render_stateful_widget(t,rows[1],&mut state);
 }
@@ -184,35 +370,59 @@ fn draw_transfers(f:&mut Frame,rows:&[Transfer],title:&str,area:Rect) {
 
 #[tokio::main]
 async fn main()->Result<()> {
-    let args=Args::parse(); let mut config=read_config()?; if let Some(u)=args.url {config.url=u} if let Some(k)=args.api_key {config.api_key=k} save_config(&config)?;
+    let args=Args::parse(); let mut config=read_config()?;
+    if config.api_key.is_empty() {
+        if let Some(data)=directories::ProjectDirs::from("org","seekertui","seekertui") {
+            if let Some(key)=read_generated_key(&data.data_dir().join("slskd").join("slskd.yml")) {config.api_key=key;}
+        }
+    }
+    if let Some(u)=args.url {config.url=u} if let Some(k)=args.api_key {config.api_key=k} save_config(&config)?;
     let client=reqwest::Client::builder().timeout(Duration::from_secs(12)).build()?;
     let first=if config.api_key.is_empty(){Tab::Setup}else{Tab::Search};
-    let mut app=App{tab:first,input:String::new(),hits:vec![],downloads:vec![],uploads:vec![],selected:0,status:"Configure slskd to get started".into(),busy:false,help:false,connected:false,config,client,setup_field:0};
+    let user_dirs=directories::UserDirs::new();
+    if config.share_directory.is_empty(){config.share_directory=user_dirs.as_ref().and_then(|u|{let p=u.home_dir().join("Music");p.is_dir().then(||p.to_string_lossy().into_owned())}).unwrap_or_default();}
+    if config.download_directory.is_empty(){config.download_directory=user_dirs.as_ref().and_then(|u|u.download_dir().map(|p|p.to_string_lossy().into_owned())).unwrap_or_default();}
+    save_config(&config)?;
+    let mut app=App{tab:first,input:String::new(),hits:vec![],downloads:vec![],uploads:vec![],selected:0,selected_results:BTreeSet::new(),status:"Choose local setup or connect to slskd".into(),busy:false,help:false,connected:false,config,client,setup_mode:0,setup_field:0,setup_task:None,search_task:None};
+    if !app.config.api_key.is_empty() { app.refresh().await; }
     enable_raw_mode()?; let mut stdout=io::stdout(); execute!(stdout,EnterAlternateScreen)?; let backend=CrosstermBackend::new(stdout); let mut terminal=Terminal::new(backend)?;
     let result=run(&mut terminal,&mut app).await;
     disable_raw_mode()?; execute!(terminal.backend_mut(),LeaveAlternateScreen)?; terminal.show_cursor()?; result
 }
 async fn run(t:&mut Terminal<CrosstermBackend<io::Stdout>>,app:&mut App)->Result<()> {
     loop {
+        app.poll_local_setup().await;
+        app.poll_search().await;
         t.draw(|f|draw(f,app))?;
         if event::poll(Duration::from_millis(150))? { if let Event::Key(k)=event::read()? {if k.kind!=KeyEventKind::Press{continue}
             match k.code {
-                KeyCode::Char('q')=>return Ok(()), KeyCode::Char('?')=>app.help=!app.help,
-                KeyCode::Esc=>{app.help=false;app.input.clear();}, KeyCode::Tab=>{if app.tab==Tab::Setup {app.setup_field=(app.setup_field+1)%2;} else {app.tab=match app.tab{Tab::Setup=>Tab::Search,Tab::Search=>Tab::Downloads,Tab::Downloads=>Tab::Uploads,Tab::Uploads=>Tab::Shares,Tab::Shares=>Tab::Setup};app.selected=0;app.refresh().await;}},
                 KeyCode::Char('c') if k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)=>return Ok(()),
-                KeyCode::Char(c) if app.tab==Tab::Setup=>{let field=if app.setup_field==0{&mut app.config.url}else{&mut app.config.api_key};field.push(c);},
-                KeyCode::Char('/')=>{app.tab=Tab::Search;},
-                KeyCode::Char('1')=>app.tab=Tab::Setup,KeyCode::Char('2')=>app.tab=Tab::Search,KeyCode::Char('3')=>app.tab=Tab::Downloads,KeyCode::Char('4')=>app.tab=Tab::Uploads,KeyCode::Char('5')=>app.tab=Tab::Shares,
+                KeyCode::Char('q') if app.tab!=Tab::Setup=>return Ok(()),
+                KeyCode::Char('?') if app.tab!=Tab::Setup=>app.help=!app.help,
+                KeyCode::Esc if app.tab==Tab::Setup && app.setup_mode!=0=>{app.setup_mode=0;app.setup_field=0;app.status="Choose local setup or connect to slskd".into();},
+                KeyCode::Esc=>{app.help=false;app.input.clear();},
+                KeyCode::Tab=>{if app.tab==Tab::Setup && !app.connected {if app.setup_mode!=0 {let count=if app.setup_mode==1{2}else{4};app.setup_field=(app.setup_field+1)%count;}} else {app.tab=match (app.connected,app.tab){(true,Tab::Search)=>Tab::Downloads,(true,Tab::Downloads)=>Tab::Uploads,(true,Tab::Uploads)=>Tab::Shares,(true,_)=>Tab::Search,(false,Tab::Setup)=>Tab::Search,(false,Tab::Search)=>Tab::Downloads,(false,Tab::Downloads)=>Tab::Uploads,(false,Tab::Uploads)=>Tab::Shares,(false,Tab::Shares)=>Tab::Setup};app.selected=0;app.refresh().await;}},
+                KeyCode::Char('d') if app.tab==Tab::Setup && app.setup_mode==0=>{app.setup_mode=2;app.setup_field=0;app.status="Enter Soulseek credentials and folders".into();},
+                KeyCode::Char('e') if app.tab==Tab::Setup && app.setup_mode==0=>{app.setup_mode=1;app.setup_field=0;app.status="Connect an existing slskd service".into();},
+                KeyCode::Char(c) if app.tab==Tab::Setup && app.setup_mode!=0=>app.setup_value_mut().push(c),
+                KeyCode::Char('/') if app.tab!=Tab::Setup=>{app.tab=Tab::Search;},
+                KeyCode::Char('1') if app.connected=>app.tab=Tab::Search,KeyCode::Char('2') if app.connected=>app.tab=Tab::Downloads,KeyCode::Char('3') if app.connected=>app.tab=Tab::Uploads,KeyCode::Char('4') if app.connected=>app.tab=Tab::Shares,
+                KeyCode::Char('1') if app.tab!=Tab::Setup && !app.connected=>app.tab=Tab::Setup,KeyCode::Char('2') if app.tab!=Tab::Setup=>app.tab=Tab::Search,KeyCode::Char('3') if app.tab!=Tab::Setup=>app.tab=Tab::Downloads,KeyCode::Char('4') if app.tab!=Tab::Setup=>app.tab=Tab::Uploads,KeyCode::Char('5') if app.tab!=Tab::Setup && !app.connected=>app.tab=Tab::Shares,
                 KeyCode::Char('r') if app.tab!=Tab::Setup=>app.refresh().await,
+                KeyCode::Char(' ') if app.tab==Tab::Search && !app.hits.is_empty()=>{if !app.selected_results.insert(app.selected){app.selected_results.remove(&app.selected);}},
+                KeyCode::Char('a') if app.tab==Tab::Search && !app.hits.is_empty()=>app.selected_results=(0..app.hits.len()).collect(),
+                KeyCode::Char('f') if app.tab==Tab::Search && !app.hits.is_empty()=>app.download_folder().await,
                 KeyCode::Up if app.tab==Tab::Setup=>app.setup_field=app.setup_field.saturating_sub(1),
-                KeyCode::Down if app.tab==Tab::Setup=>app.setup_field=(app.setup_field+1).min(1),
+                KeyCode::Down if app.tab==Tab::Setup=>app.setup_field=(app.setup_field+1).min(if app.setup_mode==1{1}else if app.setup_mode==2{3}else{0}),
                 KeyCode::Up=>app.selected=app.selected.saturating_sub(1),
                 KeyCode::Down=>app.selected=app.selected.saturating_add(1).min(app.hits.len().saturating_sub(1)),
-                KeyCode::Enter if app.tab==Tab::Setup=>{if let Err(e)=save_config(&app.config){app.status=format!("Could not save settings: {e}")}else{app.status="Settings saved; checking slskd…".into();app.refresh().await;}},
-                KeyCode::Enter=>if app.tab==Tab::Search {if app.hits.is_empty(){app.search().await}else{app.download_selected().await}},
-                KeyCode::Backspace if app.tab==Tab::Setup=>{let field=if app.setup_field==0{&mut app.config.url}else{&mut app.config.api_key};field.pop();},
-                KeyCode::Char(c) if app.tab==Tab::Search && !app.help=>app.input.push(c),
-                KeyCode::Backspace if app.tab==Tab::Search=>{app.input.pop();},
+                KeyCode::Enter if app.tab==Tab::Setup && app.setup_mode==1=>{if let Err(e)=save_config(&app.config){app.status=format!("Could not save settings: {e}")}else{app.status="Settings saved; checking slskd…".into();app.refresh().await;if app.connected{app.tab=Tab::Search;}}},
+                KeyCode::Enter if app.tab==Tab::Setup && app.setup_mode==2 && app.setup_field<3=>app.setup_field+=1,
+                KeyCode::Enter if app.tab==Tab::Setup && app.setup_mode==2=>app.start_local_slskd(),
+                KeyCode::Enter=>if app.tab==Tab::Search {if app.hits.is_empty(){app.begin_search()}else{app.download_selected().await}},
+                KeyCode::Backspace if app.tab==Tab::Setup && app.setup_mode!=0=>{app.setup_value_mut().pop();},
+                KeyCode::Char(c) if app.tab==Tab::Search && !app.help=>{app.input.push(c);app.hits.clear();app.selected_results.clear();},
+                KeyCode::Backspace if app.tab==Tab::Search=>{app.input.pop();app.hits.clear();app.selected_results.clear();},
                 _=>{}
             }
         }}
