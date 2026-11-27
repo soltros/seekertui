@@ -36,7 +36,7 @@ impl Default for Config {
 #[derive(Clone)]
 struct SearchHit { user: String, path: String, size: u64, upload_speed: u64, bitrate: String, length: String }
 #[derive(Clone)]
-struct Transfer { user: String, path: String, size: u64, state: String, percent: String }
+struct Transfer { id: String, user: String, path: String, size: u64, speed: u64, state: String, percent: String }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab { Setup, Search, Downloads, Uploads, Shares }
@@ -48,6 +48,8 @@ struct App {
     selected_results: BTreeSet<usize>,
     transfer_selected: usize,
     last_mouse_click: Option<(Instant, u16, u16)>,
+    confirm_clear: bool,
+    last_transfer_refresh: Instant,
 }
 
 const BG: Color = Color::Rgb(13, 18, 27);
@@ -116,9 +118,8 @@ impl App {
         self.connected = connected;
         if connected {
             if self.tab == Tab::Setup { self.tab=Tab::Search; }
-            if self.tab == Tab::Downloads { self.load_transfers(false).await; }
-            if self.tab == Tab::Uploads { self.load_transfers(true).await; }
-            self.status = "Connected to slskd".into();
+            let transfers_ok=if self.tab == Tab::Downloads {self.load_transfers(false).await} else if self.tab == Tab::Uploads {self.load_transfers(true).await} else {true};
+            if transfers_ok {self.status = "Connected to slskd".into();}
         } else { self.status = "Can't reach slskd. Check connection settings and API key.".into(); }
         self.busy = false;
     }
@@ -136,7 +137,7 @@ impl App {
         }
         self.selected_results.clear();
         self.status=if errors.is_empty(){format!("Queued {queued} file(s)")}else{format!("Queued {queued}/{total}; {}",errors.join("; "))};
-        if queued>0 {self.load_transfers(false).await;}
+        if queued>0 {self.load_transfers(false).await;self.last_transfer_refresh=Instant::now();}
     }
     async fn download_folder(&mut self) {
         let Some(hit)=self.hits.get(self.selected) else{return};
@@ -146,12 +147,42 @@ impl App {
         self.selected_results=indexes.into_iter().collect();
         self.download_selected().await;
     }
-    async fn load_transfers(&mut self, upload: bool) {
+    async fn load_transfers(&mut self, upload: bool) -> bool {
         let path = if upload { "/transfers/uploads" } else { "/transfers/downloads" };
-        match self.request(reqwest::Method::GET, path, None).await {
-            Ok(v) => { let rows = parse_transfers(&v); if upload {self.uploads=rows} else {self.downloads=rows}; }
-            Err(e) => self.status = format!("Transfer list unavailable: {e}"),
+        let ok=match self.request(reqwest::Method::GET, path, None).await {
+            Ok(v) => { let rows = parse_transfers(&v); if upload {self.uploads=rows;self.transfer_selected=self.transfer_selected.min(self.uploads.len().saturating_sub(1));} else {self.downloads=rows;self.transfer_selected=self.transfer_selected.min(self.downloads.len().saturating_sub(1));} true }
+            Err(e) => {self.status = format!("Transfer list unavailable: {e}");false}
+        };
+        self.last_transfer_refresh=Instant::now();
+        ok
+    }
+    async fn remove_selected_transfer(&mut self) {
+        let upload=self.tab==Tab::Uploads;
+        let rows=if upload{&self.uploads}else{&self.downloads};
+        let Some(transfer)=rows.get(self.transfer_selected).cloned() else {self.status="No transfer selected".into();return};
+        if transfer.id.is_empty(){self.status="slskd did not provide a transfer ID; cannot cancel this row".into();return;}
+        let direction=if upload{"uploads"}else{"downloads"};
+        let path=format!("/transfers/{direction}/{}/{}?remove=true",url_encode(&transfer.user),url_encode(&transfer.id));
+        match self.request(reqwest::Method::DELETE,&path,None).await {
+            Ok(_)=>{self.status=format!("Removed {}",transfer.path);self.load_transfers(upload).await;}
+            Err(e)=>self.status=format!("Could not remove transfer: {e}"),
         }
+    }
+    async fn clear_download_queue(&mut self) {
+        let transfers=self.downloads.clone();
+        if transfers.is_empty(){self.confirm_clear=false;self.status="Download queue is already empty".into();return;}
+        let mut removed=0usize;let mut errors=Vec::new();
+        if let Err(e)=self.request(reqwest::Method::DELETE,"/transfers/downloads/all/completed",None).await{errors.push(format!("could not clear completed entries: {e}"));}
+        for transfer in transfers {
+            let state=transfer.state.to_ascii_lowercase();
+            if state.contains("complete")||state.contains("succeed")||state.contains("fail")||state.contains("error")||state.contains("cancel")||state.contains("abort"){continue;}
+            if transfer.id.is_empty(){errors.push(format!("{} has no transfer ID",transfer.path));continue;}
+            let path=format!("/transfers/downloads/{}/{}?remove=true",url_encode(&transfer.user),url_encode(&transfer.id));
+            match self.request(reqwest::Method::DELETE,&path,None).await {Ok(_)=>removed+=1,Err(e)=>errors.push(format!("{}: {e}",transfer.path))}
+        }
+        self.confirm_clear=false;
+        self.load_transfers(false).await;
+        self.status=if errors.is_empty(){format!("Cleared completed entries and cancelled {removed} active download(s)")}else{format!("Cancelled {removed}; {} failure(s): {}",errors.len(),errors.into_iter().take(2).collect::<Vec<_>>().join("; "))};
     }
 }
 async fn api_request(client:&reqwest::Client,base:&str,key:&str,method:reqwest::Method,path:&str,body:Option<Value>)->Result<Value>{
@@ -298,11 +329,6 @@ fn read_generated_key(path:&std::path::Path)->Option<String>{
 fn yaml_quote(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r") }
 fn url_encode(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect() }
 fn remote_parent(path:&str)->&str { path.rfind(['/', '\\']).map(|i|&path[..i]).unwrap_or("") }
-fn values(v: &Value) -> Vec<&Value> {
-    if let Some(a)=v.as_array(){return a.iter().collect()}
-    for k in ["responses","files","items","transfers","downloads","uploads"] { if let Some(a)=v.get(k).and_then(Value::as_array){return a.iter().collect()} }
-    Vec::new()
-}
 fn parse_hits(v: &Value) -> Vec<SearchHit> {
     let mut out=Vec::new();
     let groups:Vec<&Value>=if let Some(a)=v.as_array(){a.iter().collect()}else{v.get("responses").and_then(Value::as_array).map(|a|a.iter().collect()).unwrap_or_default()};
@@ -322,7 +348,17 @@ fn parse_hits(v: &Value) -> Vec<SearchHit> {
     out.sort_by(|a,b|b.upload_speed.cmp(&a.upload_speed).then_with(||a.user.cmp(&b.user)).then_with(||a.path.cmp(&b.path)));
     out
 }
-fn parse_transfers(v:&Value)->Vec<Transfer>{ values(v).into_iter().map(|x|Transfer{user:x.get("username").or_else(||x.get("user")).and_then(Value::as_str).unwrap_or("?").into(),path:x.get("filename").or_else(||x.get("path")).and_then(Value::as_str).unwrap_or("?").into(),size:x.get("size").and_then(Value::as_u64).unwrap_or(0),state:x.get("state").or_else(||x.get("status")).map(display_value).unwrap_or_else(||"Queued".into()),percent:x.get("percentComplete").or_else(||x.get("percent")).map(display_value).unwrap_or_default()}).collect() }
+fn parse_transfers(v:&Value)->Vec<Transfer>{
+    fn visit(v:&Value,inherited_user:&str,out:&mut Vec<Transfer>){
+        let user=v.get("username").or_else(||v.get("user")).and_then(Value::as_str).unwrap_or(inherited_user);
+        if let Some(path)=v.get("filename").or_else(||v.get("path")).and_then(Value::as_str){
+            out.push(Transfer{id:v.get("id").and_then(Value::as_str).unwrap_or_default().into(),user:user.into(),path:path.into(),size:v.get("size").and_then(Value::as_u64).unwrap_or(0),speed:v.get("averageSpeed").and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as u64,state:v.get("state").or_else(||v.get("status")).map(display_value).unwrap_or_else(||"Queued".into()),percent:v.get("percentComplete").or_else(||v.get("percent")).map(display_value).unwrap_or_default()});
+            return;
+        }
+        for key in ["files","directories","transfers","downloads","uploads","items"] {if let Some(children)=v.get(key).and_then(Value::as_array){for child in children{visit(child,user,out);}}}
+    }
+    let mut out=Vec::new();if let Some(items)=v.as_array(){for item in items{visit(item,"?",&mut out)}}else{visit(v,"?",&mut out)}out
+}
 fn display_value(v:&Value)->String { v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string()) }
 fn human_size(n:u64)->String { if n==0{return "—".into()} let units=["B","KiB","MiB","GiB","TiB"]; let mut x=n as f64; let mut i=0; while x>=1024. && i<units.len()-1 {x/=1024.;i+=1} format!("{x:.1} {}",units[i]) }
 fn human_speed(n:u64)->String { if n==0{return "—".into()} let units=["B/s","KiB/s","MiB/s","GiB/s"]; let mut x=n as f64; let mut i=0; while x>=1024. && i<units.len()-1{x/=1024.;i+=1} format!("{x:.1} {}",units[i]) }
@@ -341,11 +377,13 @@ fn draw(f:&mut Frame,app:&App) {
         Tab::Shares=>{let text=vec![Line::from(Span::styled("Your shared folders",Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),Line::from("Configured and served by slskd."),Line::from("Choose shared roots in the Setup flow or slskd configuration."),Line::from("No chat, rooms, messages, or user browsing.")]; f.render_widget(Paragraph::new(text).style(Style::default().fg(TEXT).bg(PANEL)).block(panel(" SHARES ")).wrap(Wrap{trim:true}),chunks[1]);}
     }
     let state=if app.busy{"working"}else if app.connected{"online"}else{"offline"};
-    let action=if app.tab==Tab::Search{"[Enter] search / queue  [Space] mark  [a] all  [f] queue folder"}else{"[Enter] select"};
+    let action=if app.tab==Tab::Search{"[Enter] search / queue  [Space] mark  [a] all  [f] queue folder"}else if app.tab==Tab::Downloads{"[x] remove selected  [C] clear queue"}else if app.tab==Tab::Uploads{"[x] cancel selected"}else{"[Enter] select"};
     let sections=if app.connected{"[1-4] sections"}else{"[1-5] sections"};
     let refresh_key=if app.tab==Tab::Search{"[r] text"}else{"[r] refresh"};
-    let footer=Line::from(vec![Span::styled(format!(" ● {state} "),Style::default().fg(if app.connected{ACCENT}else{Color::Rgb(245,120,120)}).add_modifier(Modifier::BOLD)),Span::styled(format!("{}   {sections}  [/] search  {action}  {refresh_key}  [mouse] click / wheel  [?] help  [q] quit",app.status),Style::default().fg(MUTED))]); f.render_widget(Paragraph::new(footer).style(Style::default().bg(BG)),chunks[2]);
-    if app.help {let area=centered(f.area(),72,20); f.render_widget(Clear,area); f.render_widget(Paragraph::new("Keyboard and mouse\n\nTab or click the top bar   Switch section\n/ or click search field     Edit search\nEnter                       Search / queue checked results\nSpace                       Check or uncheck selected result\na                           Check all results\nf                           Queue visible matches in folder\n↑ / ↓ or wheel              Move through results\nClick a row                 Select it\nDouble-click a result       Queue it\nEsc                         Clear input / close help\n?                           Toggle help\nCtrl+C                      Quit\n\nThe interface has no social features.").style(Style::default().bg(PANEL).fg(TEXT)).block(panel(" HELP ")).wrap(Wrap{trim:false}),area);}
+    let quit_hint=if app.tab==Tab::Search{"[Ctrl+C] quit"}else{"[q] quit"};
+    let footer=Line::from(vec![Span::styled(format!(" ● {state} "),Style::default().fg(if app.connected{ACCENT}else{Color::Rgb(245,120,120)}).add_modifier(Modifier::BOLD)),Span::styled(format!("{}   {sections}  [/] search  {action}  {refresh_key}  [mouse] click / wheel  [?] help  {quit_hint}",app.status),Style::default().fg(MUTED))]); f.render_widget(Paragraph::new(footer).style(Style::default().bg(BG)),chunks[2]);
+    if app.help {let area=centered(f.area(),76,22); f.render_widget(Clear,area); f.render_widget(Paragraph::new("Keyboard and mouse\n\nTab or click the top bar   Switch section\n/ or click search field     Edit search\nEnter                       Search / queue checked results\nSpace                       Check or uncheck selected result\na                           Check all results\nf                           Queue visible matches in folder\n↑ / ↓ or wheel              Move through rows\nClick a row                 Select it\nDouble-click a result       Queue it\nRight-click a transfer      Cancel and remove it\nx / Delete                  Cancel and remove selected transfer\nC                           Clear download queue (confirm with y)\nEsc                         Clear input / dismiss dialog\n?                           Toggle help\nCtrl+C                      Quit\n\nThe interface has no social features.").style(Style::default().bg(PANEL).fg(TEXT)).block(panel(" HELP ")).wrap(Wrap{trim:false}),area);}
+    if app.confirm_clear {let area=centered(f.area(),58,7);f.render_widget(Clear,area);f.render_widget(Paragraph::new("Cancel and remove every tracked download?\n\n[y] confirm     [n] / [Esc] keep queue").style(Style::default().bg(PANEL).fg(TEXT)).block(panel(" CLEAR DOWNLOAD QUEUE ")).alignment(ratatui::layout::Alignment::Center),area);}
 }
 fn draw_setup(f:&mut Frame,app:&App,area:Rect) {
     let mut lines=vec![Line::from(Span::styled("Get connected",Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),Line::from("")];
@@ -386,10 +424,10 @@ fn draw_search(f:&mut Frame,app:&App,area:Rect) {
     let mut state=ratatui::widgets::TableState::default(); if !app.hits.is_empty(){state.select(Some(app.selected.min(app.hits.len()-1)));} f.render_stateful_widget(t,rows[1],&mut state);
 }
 fn draw_transfers(f:&mut Frame,rows:&[Transfer],title:&str,area:Rect,selected:usize) {
-    let header=Row::new(["User","File","Size","State","Progress"]).style(Style::default().fg(ACCENT).bg(PANEL_ALT).add_modifier(Modifier::BOLD));
-    let data=rows.iter().map(|t|Row::new(vec![Cell::from(t.user.clone()),Cell::from(t.path.clone()),Cell::from(human_size(t.size)),Cell::from(t.state.clone()),Cell::from(t.percent.clone())]).style(Style::default().fg(TEXT).bg(PANEL)));
+    let header=Row::new(["User","File","Size","Speed","State","Progress"]).style(Style::default().fg(ACCENT).bg(PANEL_ALT).add_modifier(Modifier::BOLD));
+    let data=rows.iter().map(|t|Row::new(vec![Cell::from(t.user.clone()),Cell::from(t.path.clone()),Cell::from(human_size(t.size)),Cell::from(Span::styled(human_speed(t.speed),Style::default().fg(ACCENT_ALT))),Cell::from(t.state.clone()),Cell::from(t.percent.clone())]).style(Style::default().fg(TEXT).bg(PANEL)));
     let panel_title=format!(" {}  ·  {} ",title.to_uppercase(),rows.len());
-    let table=Table::new(data,[Constraint::Length(18),Constraint::Min(24),Constraint::Length(10),Constraint::Length(18),Constraint::Length(10)]).header(header).style(Style::default().bg(PANEL).fg(TEXT)).row_highlight_style(Style::default().bg(SELECTED_BG).fg(Color::White)).block(panel(&panel_title));
+    let table=Table::new(data,[Constraint::Length(18),Constraint::Min(20),Constraint::Length(10),Constraint::Length(11),Constraint::Length(18),Constraint::Length(10)]).header(header).style(Style::default().bg(PANEL).fg(TEXT)).row_highlight_style(Style::default().bg(SELECTED_BG).fg(Color::White)).block(panel(&panel_title));
     let mut state=ratatui::widgets::TableState::default();if !rows.is_empty(){state.select(Some(selected.min(rows.len()-1)));}f.render_stateful_widget(table,area,&mut state);
 }
 
@@ -408,7 +446,7 @@ async fn main()->Result<()> {
     if config.share_directory.is_empty(){config.share_directory=user_dirs.as_ref().and_then(|u|{let p=u.home_dir().join("Music");p.is_dir().then(||p.to_string_lossy().into_owned())}).unwrap_or_default();}
     if config.download_directory.is_empty(){config.download_directory=user_dirs.as_ref().and_then(|u|u.download_dir().map(|p|p.to_string_lossy().into_owned())).unwrap_or_default();}
     save_config(&config)?;
-    let mut app=App{tab:first,input:String::new(),hits:vec![],downloads:vec![],uploads:vec![],selected:0,selected_results:BTreeSet::new(),transfer_selected:0,last_mouse_click:None,status:"Choose local setup or connect to slskd".into(),busy:false,help:false,connected:false,config,client,setup_mode:0,setup_field:0,setup_task:None,search_task:None};
+    let mut app=App{tab:first,input:String::new(),hits:vec![],downloads:vec![],uploads:vec![],selected:0,selected_results:BTreeSet::new(),transfer_selected:0,last_mouse_click:None,confirm_clear:false,last_transfer_refresh:Instant::now(),status:"Choose local setup or connect to slskd".into(),busy:false,help:false,connected:false,config,client,setup_mode:0,setup_field:0,setup_task:None,search_task:None};
     if !app.config.api_key.is_empty() { app.refresh().await; }
     enable_raw_mode()?; let mut stdout=io::stdout(); execute!(stdout,EnterAlternateScreen,EnableMouseCapture)?; let backend=CrosstermBackend::new(stdout); let mut terminal=Terminal::new(backend)?;
     let result=run(&mut terminal,&mut app).await;
@@ -418,13 +456,19 @@ async fn run(t:&mut Terminal<CrosstermBackend<io::Stdout>>,app:&mut App)->Result
     loop {
         app.poll_local_setup().await;
         app.poll_search().await;
+        if app.connected && matches!(app.tab,Tab::Downloads|Tab::Uploads) && app.last_transfer_refresh.elapsed()>=Duration::from_secs(2){app.load_transfers(app.tab==Tab::Uploads).await;}
         t.draw(|f|draw(f,app))?;
         if event::poll(Duration::from_millis(150))? { match event::read()? {
         Event::Mouse(m)=>handle_mouse(t,app,m).await,
         Event::Key(k)=>{if k.kind!=KeyEventKind::Press{continue}
             match k.code {
                 KeyCode::Char('c') if k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)=>return Ok(()),
-                KeyCode::Char('q') if app.tab!=Tab::Setup=>return Ok(()),
+                KeyCode::Char('q') if app.tab!=Tab::Setup && app.tab!=Tab::Search=>return Ok(()),
+                KeyCode::Char('x')|KeyCode::Delete if matches!(app.tab,Tab::Downloads|Tab::Uploads)=>app.remove_selected_transfer().await,
+                KeyCode::Char('C') if app.tab==Tab::Downloads && !app.confirm_clear=>app.confirm_clear=true,
+                KeyCode::Char('y') if app.confirm_clear=>app.clear_download_queue().await,
+                KeyCode::Char('n') if app.confirm_clear=>app.confirm_clear=false,
+                KeyCode::Esc if app.confirm_clear=>app.confirm_clear=false,
                 KeyCode::Char('?') if app.tab!=Tab::Setup=>app.help=!app.help,
                 KeyCode::Esc if app.tab==Tab::Setup && app.setup_mode!=0=>{app.setup_mode=0;app.setup_field=0;app.status="Choose local setup or connect to slskd".into();},
                 KeyCode::Esc=>{app.help=false;app.input.clear();},
@@ -476,7 +520,7 @@ async fn handle_mouse(t:&Terminal<CrosstermBackend<io::Stdout>>,app:&mut App,m:M
             if app.tab==Tab::Search {
                 let rows=Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(3),Constraint::Min(3)]).split(chunks[1]);
                 if inside(rows[0],m.column,m.row){app.last_mouse_click=None;return}
-                if inside(rows[1],m.column,m.row)&&!app.hits.is_empty(){
+                if inside(rows[1],m.column,m.row)&&m.row>=rows[1].y.saturating_add(2)&&!app.hits.is_empty(){
                     let index=(m.row as usize).saturating_sub(rows[1].y as usize+2);
                     if index<app.hits.len(){
                         app.selected=index;
@@ -486,13 +530,17 @@ async fn handle_mouse(t:&Terminal<CrosstermBackend<io::Stdout>>,app:&mut App,m:M
                 }
             } else if matches!(app.tab,Tab::Downloads|Tab::Uploads) {
                 let len=if app.tab==Tab::Downloads{app.downloads.len()}else{app.uploads.len()};
-                if inside(chunks[1],m.column,m.row){let index=(m.row as usize).saturating_sub(chunks[1].y as usize+2);if index<len{app.transfer_selected=index;}}
+                if inside(chunks[1],m.column,m.row)&&m.row>=chunks[1].y.saturating_add(2){let index=(m.row as usize).saturating_sub(chunks[1].y as usize+2);if index<len{app.transfer_selected=index;}}
             } else if app.tab==Tab::Setup && app.setup_mode==0 {
                 if m.row<=chunks[1].y.saturating_add(4){app.setup_mode=2;app.setup_field=0;}else{app.setup_mode=1;app.setup_field=0;}
             } else if app.tab==Tab::Setup && app.setup_mode!=0 {
                 let row=m.row.saturating_sub(chunks[1].y.saturating_add(3)) as usize;
                 let max=if app.setup_mode==1{1}else{3};if row<=max{app.setup_field=row;}
             }
+        }
+        MouseEventKind::Down(MouseButton::Right) if matches!(app.tab,Tab::Downloads|Tab::Uploads)=>{
+            let rows=if app.tab==Tab::Downloads{&app.downloads}else{&app.uploads};
+            if inside(chunks[1],m.column,m.row)&&m.row>=chunks[1].y.saturating_add(2){let index=(m.row as usize).saturating_sub(chunks[1].y as usize+2);if index<rows.len(){app.transfer_selected=index;app.remove_selected_transfer().await;}}
         }
         _=>{}
     }
