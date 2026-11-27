@@ -1,10 +1,10 @@
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use crossterm::{event::{self, Event, KeyCode, KeyEventKind}, execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
-use ratatui::{backend::CrosstermBackend, layout::{Constraint, Direction, Layout, Rect}, style::{Color, Modifier, Style}, text::{Line, Span}, widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Tabs, Wrap}, Frame, Terminal};
+use crossterm::{event::{self, Event, KeyCode, KeyEventKind, MouseButton, MouseEvent, MouseEventKind, EnableMouseCapture, DisableMouseCapture}, execute, terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen}};
+use ratatui::{backend::CrosstermBackend, layout::{Constraint, Direction, Layout, Rect}, style::{Color, Modifier, Style}, text::{Line, Span}, widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, Tabs, Wrap}, Frame, Terminal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, fs, io, path::PathBuf, process::Stdio, time::Duration};
+use std::{collections::BTreeSet, fs, io, path::PathBuf, process::Stdio, time::{Duration, Instant}};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -46,6 +46,24 @@ struct App {
     setup_mode: u8, setup_field: usize, setup_task: Option<tokio::task::JoinHandle<Result<String>>>,
     search_task: Option<tokio::task::JoinHandle<Result<(String, Vec<SearchHit>)>>>,
     selected_results: BTreeSet<usize>,
+    transfer_selected: usize,
+    last_mouse_click: Option<(Instant, u16, u16)>,
+}
+
+const BG: Color = Color::Rgb(13, 18, 27);
+const PANEL: Color = Color::Rgb(21, 29, 41);
+const PANEL_ALT: Color = Color::Rgb(27, 37, 51);
+const BORDER: Color = Color::Rgb(57, 76, 96);
+const TEXT: Color = Color::Rgb(218, 229, 239);
+const MUTED: Color = Color::Rgb(132, 153, 173);
+const ACCENT: Color = Color::Rgb(74, 220, 199);
+const ACCENT_ALT: Color = Color::Rgb(121, 181, 255);
+const SELECTED_BG: Color = Color::Rgb(41, 65, 78);
+
+fn panel<'a>(title: &'a str) -> Block<'a> {
+    Block::default().borders(Borders::ALL).border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER)).style(Style::default().bg(PANEL).fg(TEXT))
+        .title(Span::styled(title, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
 }
 
 fn config_path() -> Result<PathBuf> {
@@ -310,23 +328,24 @@ fn human_size(n:u64)->String { if n==0{return "—".into()} let units=["B","KiB"
 fn human_speed(n:u64)->String { if n==0{return "—".into()} let units=["B/s","KiB/s","MiB/s","GiB/s"]; let mut x=n as f64; let mut i=0; while x>=1024. && i<units.len()-1{x/=1024.;i+=1} format!("{x:.1} {}",units[i]) }
 fn centered(area:Rect,w:u16,h:u16)->Rect { Rect{x:area.x.saturating_add(area.width.saturating_sub(w)/2),y:area.y.saturating_add(area.height.saturating_sub(h)/2),width:w.min(area.width),height:h.min(area.height)} }
 fn draw(f:&mut Frame,app:&App) {
+    f.render_widget(Block::default().style(Style::default().bg(BG).fg(TEXT)),f.area());
     let chunks=Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(3),Constraint::Min(5),Constraint::Length(2)]).split(f.area());
     let names:Vec<&str>=if app.connected{vec!["Search","Downloads","Uploads","Shares"]}else{vec!["Setup","Search","Downloads","Uploads","Shares"]};
     let selected=match (app.connected,app.tab) {(false,Tab::Setup)=>0,(false,Tab::Search)=>1,(false,Tab::Downloads)=>2,(false,Tab::Uploads)=>3,(false,Tab::Shares)=>4,(true,Tab::Search)=>0,(true,Tab::Downloads)=>1,(true,Tab::Uploads)=>2,(true,Tab::Shares)=>3,(true,Tab::Setup)=>0};
-    let tabs=Tabs::new(names.iter().map(|x|Line::from(*x))).select(selected).block(Block::default().borders(Borders::ALL).title(" SEEKERTUI ")).highlight_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)); f.render_widget(tabs,chunks[0]);
+    let tabs=Tabs::new(names.iter().map(|x|Line::from(*x))).select(selected).divider(Span::styled("  •  ",Style::default().fg(BORDER))).block(panel(" SEEKERTUI  ·  SOULSEEK FILE DESK ")).style(Style::default().fg(MUTED).bg(PANEL)).highlight_style(Style::default().fg(ACCENT).bg(PANEL_ALT).add_modifier(Modifier::BOLD)); f.render_widget(tabs,chunks[0]);
     match app.tab {
         Tab::Setup=>draw_setup(f,app,chunks[1]),
         Tab::Search=>draw_search(f,app,chunks[1]),
-        Tab::Downloads=>draw_transfers(f,&app.downloads,"Downloads",chunks[1]),
-        Tab::Uploads=>draw_transfers(f,&app.uploads,"Uploads",chunks[1]),
-        Tab::Shares=>{let text=vec![Line::from("Shares are configured and served by slskd."),Line::from("Use slskd's share roots to choose what you make available."),Line::from("This client does not expose chat, rooms, messaging, profiles, or user browsing.")]; f.render_widget(Paragraph::new(text).block(Block::default().borders(Borders::ALL).title(" Shared files ")).wrap(Wrap{trim:true}),chunks[1]);}
+        Tab::Downloads=>draw_transfers(f,&app.downloads,"Downloads",chunks[1],app.transfer_selected),
+        Tab::Uploads=>draw_transfers(f,&app.uploads,"Uploads",chunks[1],app.transfer_selected),
+        Tab::Shares=>{let text=vec![Line::from(Span::styled("Your shared folders",Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),Line::from("Configured and served by slskd."),Line::from("Choose shared roots in the Setup flow or slskd configuration."),Line::from("No chat, rooms, messages, or user browsing.")]; f.render_widget(Paragraph::new(text).style(Style::default().fg(TEXT).bg(PANEL)).block(panel(" SHARES ")).wrap(Wrap{trim:true}),chunks[1]);}
     }
     let state=if app.busy{"working"}else if app.connected{"online"}else{"offline"};
     let action=if app.tab==Tab::Search{"[Enter] search / queue  [Space] mark  [a] all  [f] queue folder"}else{"[Enter] select"};
     let sections=if app.connected{"[1-4] sections"}else{"[1-5] sections"};
     let refresh_key=if app.tab==Tab::Search{"[r] text"}else{"[r] refresh"};
-    let footer=Line::from(vec![Span::styled(format!(" {state} "),Style::default().fg(if app.connected{Color::Green}else{Color::Red})),Span::raw(format!("{}   {sections}  [/] search  {action}  {refresh_key}  [?] help  [q] quit",app.status))]); f.render_widget(Paragraph::new(footer),chunks[2]);
-    if app.help {let area=centered(f.area(),68,19); f.render_widget(Clear,area); f.render_widget(Paragraph::new("Keyboard help\n\n1–4 / Tab   Switch section\n/             Focus search\nEnter         Search / queue checked or current file\nSpace         Check or uncheck selected result\na             Check all results\nf             Queue matching files in selected folder\n↑ / ↓         Select a result\nr             Refresh current view\nEsc           Clear input or close help\n?             Toggle help\nq             Quit\n\nThe interface has no social features.").block(Block::default().title(" Help ").borders(Borders::ALL)).wrap(Wrap{trim:false}),area);}
+    let footer=Line::from(vec![Span::styled(format!(" ● {state} "),Style::default().fg(if app.connected{ACCENT}else{Color::Rgb(245,120,120)}).add_modifier(Modifier::BOLD)),Span::styled(format!("{}   {sections}  [/] search  {action}  {refresh_key}  [mouse] click / wheel  [?] help  [q] quit",app.status),Style::default().fg(MUTED))]); f.render_widget(Paragraph::new(footer).style(Style::default().bg(BG)),chunks[2]);
+    if app.help {let area=centered(f.area(),72,20); f.render_widget(Clear,area); f.render_widget(Paragraph::new("Keyboard and mouse\n\nTab or click the top bar   Switch section\n/ or click search field     Edit search\nEnter                       Search / queue checked results\nSpace                       Check or uncheck selected result\na                           Check all results\nf                           Queue visible matches in folder\n↑ / ↓ or wheel              Move through results\nClick a row                 Select it\nDouble-click a result       Queue it\nEsc                         Clear input / close help\n?                           Toggle help\nCtrl+C                      Quit\n\nThe interface has no social features.").style(Style::default().bg(PANEL).fg(TEXT)).block(panel(" HELP ")).wrap(Wrap{trim:false}),area);}
 }
 fn draw_setup(f:&mut Frame,app:&App,area:Rect) {
     let mut lines=vec![Line::from(Span::styled("Get connected",Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),Line::from("")];
@@ -354,22 +373,24 @@ fn draw_setup(f:&mut Frame,app:&App,area:Rect) {
             lines.push(Line::from("Docker must be installed and running. Your shared folder is read-only."));
         }
     }
-    f.render_widget(Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Getting started ")).wrap(Wrap{trim:false}),area);
+    f.render_widget(Paragraph::new(lines).style(Style::default().fg(TEXT).bg(PANEL)).block(panel(" SETUP ")).wrap(Wrap{trim:false}),area);
 }
 fn draw_search(f:&mut Frame,app:&App,area:Rect) {
     let rows=Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(3),Constraint::Min(3)]).split(area);
-    f.render_widget(Paragraph::new(format!(" {}",app.input)).style(Style::default().fg(Color::White)).block(Block::default().borders(Borders::ALL).title(" Search Soulseek · press Enter ")),rows[0]);
-    let header=Row::new(["Sel","User","File","Size","Peer speed","Bitrate","Length"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
-    let data=app.hits.iter().enumerate().map(|(i,h)|Row::new(vec![Cell::from(if app.selected_results.contains(&i){"●"}else{" "}),Cell::from(h.user.clone()),Cell::from(h.path.clone()),Cell::from(human_size(h.size)),Cell::from(human_speed(h.upload_speed)),Cell::from(h.bitrate.clone()),Cell::from(h.length.clone())]));
+    f.render_widget(Paragraph::new(format!("  {}",app.input)).style(Style::default().fg(TEXT).bg(PANEL_ALT)).block(panel(" SEARCH SOULSEEK  ·  TYPE AND PRESS ENTER ")),rows[0]);
+    let header=Row::new(["Sel","User","File","Size","Peer speed","Bitrate","Length"]).style(Style::default().fg(ACCENT).bg(PANEL_ALT).add_modifier(Modifier::BOLD));
+    let data=app.hits.iter().enumerate().map(|(i,h)|Row::new(vec![Cell::from(Span::styled(if app.selected_results.contains(&i){"●"}else{"○"},Style::default().fg(if app.selected_results.contains(&i){ACCENT}else{MUTED}))),Cell::from(h.user.clone()),Cell::from(h.path.clone()),Cell::from(human_size(h.size)),Cell::from(Span::styled(human_speed(h.upload_speed),Style::default().fg(ACCENT_ALT))),Cell::from(h.bitrate.clone()),Cell::from(h.length.clone())]).style(Style::default().fg(TEXT).bg(PANEL)));
     let widths=[Constraint::Length(4),Constraint::Length(18),Constraint::Min(24),Constraint::Length(10),Constraint::Length(12),Constraint::Length(10),Constraint::Length(8)];
-    let t=Table::new(data,widths).header(header).row_highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White)).block(Block::default().borders(Borders::ALL).title(format!(" Results ({}) ",app.hits.len())));
+    let title=format!(" RESULTS  ·  {} ",app.hits.len());
+    let t=Table::new(data,widths).header(header).style(Style::default().bg(PANEL).fg(TEXT)).row_highlight_style(Style::default().bg(SELECTED_BG).fg(Color::White).add_modifier(Modifier::BOLD)).block(panel(&title));
     let mut state=ratatui::widgets::TableState::default(); if !app.hits.is_empty(){state.select(Some(app.selected.min(app.hits.len()-1)));} f.render_stateful_widget(t,rows[1],&mut state);
 }
-fn draw_transfers(f:&mut Frame,rows:&[Transfer],title:&str,area:Rect) {
-    let header=Row::new(["User","File","Size","State","Progress"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
-    let data=rows.iter().map(|t|Row::new(vec![Cell::from(t.user.clone()),Cell::from(t.path.clone()),Cell::from(human_size(t.size)),Cell::from(t.state.clone()),Cell::from(t.percent.clone())]));
-    let table=Table::new(data,[Constraint::Length(18),Constraint::Min(24),Constraint::Length(10),Constraint::Length(18),Constraint::Length(10)]).header(header).block(Block::default().borders(Borders::ALL).title(format!(" {title} ({}) ",rows.len())));
-    f.render_widget(table,area);
+fn draw_transfers(f:&mut Frame,rows:&[Transfer],title:&str,area:Rect,selected:usize) {
+    let header=Row::new(["User","File","Size","State","Progress"]).style(Style::default().fg(ACCENT).bg(PANEL_ALT).add_modifier(Modifier::BOLD));
+    let data=rows.iter().map(|t|Row::new(vec![Cell::from(t.user.clone()),Cell::from(t.path.clone()),Cell::from(human_size(t.size)),Cell::from(t.state.clone()),Cell::from(t.percent.clone())]).style(Style::default().fg(TEXT).bg(PANEL)));
+    let panel_title=format!(" {}  ·  {} ",title.to_uppercase(),rows.len());
+    let table=Table::new(data,[Constraint::Length(18),Constraint::Min(24),Constraint::Length(10),Constraint::Length(18),Constraint::Length(10)]).header(header).style(Style::default().bg(PANEL).fg(TEXT)).row_highlight_style(Style::default().bg(SELECTED_BG).fg(Color::White)).block(panel(&panel_title));
+    let mut state=ratatui::widgets::TableState::default();if !rows.is_empty(){state.select(Some(selected.min(rows.len()-1)));}f.render_stateful_widget(table,area,&mut state);
 }
 
 #[tokio::main]
@@ -387,18 +408,20 @@ async fn main()->Result<()> {
     if config.share_directory.is_empty(){config.share_directory=user_dirs.as_ref().and_then(|u|{let p=u.home_dir().join("Music");p.is_dir().then(||p.to_string_lossy().into_owned())}).unwrap_or_default();}
     if config.download_directory.is_empty(){config.download_directory=user_dirs.as_ref().and_then(|u|u.download_dir().map(|p|p.to_string_lossy().into_owned())).unwrap_or_default();}
     save_config(&config)?;
-    let mut app=App{tab:first,input:String::new(),hits:vec![],downloads:vec![],uploads:vec![],selected:0,selected_results:BTreeSet::new(),status:"Choose local setup or connect to slskd".into(),busy:false,help:false,connected:false,config,client,setup_mode:0,setup_field:0,setup_task:None,search_task:None};
+    let mut app=App{tab:first,input:String::new(),hits:vec![],downloads:vec![],uploads:vec![],selected:0,selected_results:BTreeSet::new(),transfer_selected:0,last_mouse_click:None,status:"Choose local setup or connect to slskd".into(),busy:false,help:false,connected:false,config,client,setup_mode:0,setup_field:0,setup_task:None,search_task:None};
     if !app.config.api_key.is_empty() { app.refresh().await; }
-    enable_raw_mode()?; let mut stdout=io::stdout(); execute!(stdout,EnterAlternateScreen)?; let backend=CrosstermBackend::new(stdout); let mut terminal=Terminal::new(backend)?;
+    enable_raw_mode()?; let mut stdout=io::stdout(); execute!(stdout,EnterAlternateScreen,EnableMouseCapture)?; let backend=CrosstermBackend::new(stdout); let mut terminal=Terminal::new(backend)?;
     let result=run(&mut terminal,&mut app).await;
-    disable_raw_mode()?; execute!(terminal.backend_mut(),LeaveAlternateScreen)?; terminal.show_cursor()?; result
+    disable_raw_mode()?; execute!(terminal.backend_mut(),DisableMouseCapture,LeaveAlternateScreen)?; terminal.show_cursor()?; result
 }
 async fn run(t:&mut Terminal<CrosstermBackend<io::Stdout>>,app:&mut App)->Result<()> {
     loop {
         app.poll_local_setup().await;
         app.poll_search().await;
         t.draw(|f|draw(f,app))?;
-        if event::poll(Duration::from_millis(150))? { if let Event::Key(k)=event::read()? {if k.kind!=KeyEventKind::Press{continue}
+        if event::poll(Duration::from_millis(150))? { match event::read()? {
+        Event::Mouse(m)=>handle_mouse(t,app,m).await,
+        Event::Key(k)=>{if k.kind!=KeyEventKind::Press{continue}
             match k.code {
                 KeyCode::Char('c') if k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)=>return Ok(()),
                 KeyCode::Char('q') if app.tab!=Tab::Setup=>return Ok(()),
@@ -429,6 +452,48 @@ async fn run(t:&mut Terminal<CrosstermBackend<io::Stdout>>,app:&mut App)->Result
                 KeyCode::Backspace if app.tab==Tab::Search=>{app.input.pop();app.hits.clear();app.selected_results.clear();},
                 _=>{}
             }
-        }}
+        }, _=>{} }}
+    }
+}
+
+fn inside(r:Rect,x:u16,y:u16)->bool{x>=r.x&&x<r.x.saturating_add(r.width)&&y>=r.y&&y<r.y.saturating_add(r.height)}
+async fn handle_mouse(t:&Terminal<CrosstermBackend<io::Stdout>>,app:&mut App,m:MouseEvent){
+    let size=t.size().unwrap_or_default(); let area=Rect{x:0,y:0,width:size.width,height:size.height};
+    let chunks=Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(3),Constraint::Min(5),Constraint::Length(2)]).split(area);
+    match m.kind {
+        MouseEventKind::ScrollUp|MouseEventKind::ScrollDown=>{
+            let down=m.kind==MouseEventKind::ScrollDown;
+            if app.tab==Tab::Setup {let max=if app.setup_mode==1{1}else if app.setup_mode==2{3}else{0};app.setup_field=if down{(app.setup_field+1).min(max)}else{app.setup_field.saturating_sub(1)};}
+            else if app.tab==Tab::Search {app.selected=if down{app.selected.saturating_add(1).min(app.hits.len().saturating_sub(1))}else{app.selected.saturating_sub(1)};}
+            else {let len=if app.tab==Tab::Downloads{app.downloads.len()}else{app.uploads.len()};app.transfer_selected=if down{app.transfer_selected.saturating_add(1).min(len.saturating_sub(1))}else{app.transfer_selected.saturating_sub(1)};}
+        }
+        MouseEventKind::Down(MouseButton::Left)=>{
+            if inside(chunks[0],m.column,m.row){
+                let names:Vec<(Tab,&str)>=if app.connected{vec![(Tab::Search,"Search"),(Tab::Downloads,"Downloads"),(Tab::Uploads,"Uploads"),(Tab::Shares,"Shares")]}else{vec![(Tab::Setup,"Setup"),(Tab::Search,"Search"),(Tab::Downloads,"Downloads"),(Tab::Uploads,"Uploads"),(Tab::Shares,"Shares")]};
+                let mut x=chunks[0].x.saturating_add(2);
+                for (tab,name) in names {let end=x.saturating_add(name.len() as u16+2);if m.column>=x.saturating_sub(1)&&m.column<end{app.tab=tab;app.selected=0;app.transfer_selected=0;app.last_mouse_click=None;if matches!(tab,Tab::Downloads|Tab::Uploads){app.refresh().await;}return}x=end.saturating_add(5);}
+            }
+            if app.tab==Tab::Search {
+                let rows=Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(3),Constraint::Min(3)]).split(chunks[1]);
+                if inside(rows[0],m.column,m.row){app.last_mouse_click=None;return}
+                if inside(rows[1],m.column,m.row)&&!app.hits.is_empty(){
+                    let index=(m.row as usize).saturating_sub(rows[1].y as usize+2);
+                    if index<app.hits.len(){
+                        app.selected=index;
+                        if app.last_mouse_click.is_some_and(|(at,x,y)|at.elapsed()<Duration::from_millis(450)&&x==m.column&&y==m.row){app.selected_results.clear();app.selected_results.insert(index);app.download_selected().await;app.last_mouse_click=None;}
+                        else{app.last_mouse_click=Some((Instant::now(),m.column,m.row));}
+                    }
+                }
+            } else if matches!(app.tab,Tab::Downloads|Tab::Uploads) {
+                let len=if app.tab==Tab::Downloads{app.downloads.len()}else{app.uploads.len()};
+                if inside(chunks[1],m.column,m.row){let index=(m.row as usize).saturating_sub(chunks[1].y as usize+2);if index<len{app.transfer_selected=index;}}
+            } else if app.tab==Tab::Setup && app.setup_mode==0 {
+                if m.row<=chunks[1].y.saturating_add(4){app.setup_mode=2;app.setup_field=0;}else{app.setup_mode=1;app.setup_field=0;}
+            } else if app.tab==Tab::Setup && app.setup_mode!=0 {
+                let row=m.row.saturating_sub(chunks[1].y.saturating_add(3)) as usize;
+                let max=if app.setup_mode==1{1}else{3};if row<=max{app.setup_field=row;}
+            }
+        }
+        _=>{}
     }
 }

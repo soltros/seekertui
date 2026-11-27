@@ -56,4 +56,6 @@ seekertui creates and reads `config.json` automatically. It stores the slskd URL
 | `Esc` | Clear search / close help |
 | `q` | Quit |
 
+Mouse is optional: click the top bar to switch sections, click a search result to select it, double-click a result to queue it, and use the wheel to move through results or transfers. In Setup, the wheel changes the selected field and clicks choose a setup option or field.
+
 Share folders and transfer directories are managed in slskd configuration. seekertui does not start a daemon or implement the Soulseek protocol itself.
