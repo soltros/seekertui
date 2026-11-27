@@ -50,15 +50,19 @@ seekertui creates and reads `config.json` automatically. It stores the slskd URL
 | `a` | Mark all visible results |
 | `Enter` | Search, or queue marked results/current result |
 | `f` | Queue visible matches in the selected peer folder |
-| `Enter` | Expand/collapse a selected transfer folder |
+| `I` in Search / `i` in Transfers | Add the selected peer to the ignore list |
+| `Enter` in Downloads/Uploads | Expand/collapse a selected transfer folder |
 | `x` / `Delete` | Cancel selected transfer or all files in a selected folder |
 | `C` then `y` | Cancel and remove every tracked download (`Esc` cancels confirmation) |
-| `1`–`4` / `Tab` | Switch sections; Setup is hidden while connected |
+| `x` / `Delete` in Ignore | Remove the selected peer from the ignore list |
+| `1`–`5` / `Tab` | Switch sections while connected; `1`–`6` in Setup mode |
 | `r` | Refresh outside Search; in Search it types `r` |
 | `?` | Help |
 | `Esc` | Clear search / close help |
 | `q` | Quit |
 
-Mouse is optional: click the top bar to switch sections, click a search result to select it, double-click a result to queue it, and use the wheel to move through results or transfers. Click a transfer folder to expand or collapse it; right-click a file to cancel and remove it. In Setup, the wheel changes the selected field and clicks choose a setup option or field.
+Mouse is optional: click the top bar to switch sections, click a search result to select it, double-click a result to queue it, and use the wheel to move through results or transfers. Click a transfer folder to expand or collapse it; right-click a file to cancel and remove it. Click an ignored username to select it or right-click to unignore it. In Setup, the wheel changes the selected field and clicks choose a setup option or field.
+
+Ignored usernames are stored in `config.json`, filtered out of search results, and can be removed from the Ignore tab. Add a user from the selected search result with `I`, or from a selected transfer with `i`.
 
 Share folders and transfer directories are managed in slskd configuration. seekertui does not start a daemon or implement the Soulseek protocol itself.
