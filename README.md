@@ -25,6 +25,16 @@ To install seekertui from a source checkout on Linux or macOS:
 
 This builds the release binary and installs it to `~/.local/bin`. Use `./install.sh --prefix DIR` to choose a different prefix, or `./install.sh --offline` to build without accessing crates.io. The script requires Rust/Cargo; local slskd setup is available in the app and requires Docker.
 
+## Publish to GitHub
+
+After authenticating with `gh auth login -h github.com`, run:
+
+```sh
+./publish.sh
+```
+
+The script creates `soltros/seekertui` as a public repository (or makes the existing repository public), pushes `main`, and verifies the visibility. Set `GITHUB_REPOSITORY=owner/name` to publish under another account or organization.
+
 You can also pass `--url` and `--api-key` at launch, or set `SLSKD_URL` and `SLSKD_API_KEY`. Values are saved in the user config directory at `seekertui/config.json`; the file is owner-only on Unix because it contains the API key.
 
 seekertui creates and reads `config.json` automatically. It stores the slskd URL and API key plus local setup values (Soulseek login and folder paths), so setup survives restarts. On Linux/macOS the file is under `~/.config/seekertui/config.json`; edit it while seekertui is closed if needed. The local slskd YAML and Docker data are under `~/.local/share/seekertui/slskd/`.
