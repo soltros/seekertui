@@ -34,7 +34,7 @@ impl Default for Config {
 }
 
 #[derive(Clone)]
-struct SearchHit { user: String, path: String, size: u64, bitrate: String, length: String }
+struct SearchHit { user: String, path: String, size: u64, upload_speed: u64, bitrate: String, length: String }
 #[derive(Clone)]
 struct Transfer { user: String, path: String, size: u64, state: String, percent: String }
 
@@ -290,21 +290,24 @@ fn parse_hits(v: &Value) -> Vec<SearchHit> {
     let groups:Vec<&Value>=if let Some(a)=v.as_array(){a.iter().collect()}else{v.get("responses").and_then(Value::as_array).map(|a|a.iter().collect()).unwrap_or_default()};
     for group in groups {
         let user=group.get("username").or_else(||group.get("user")).and_then(Value::as_str).unwrap_or("?").to_owned();
+        let upload_speed=group.get("uploadSpeed").or_else(||group.get("upload_speed")).and_then(Value::as_u64).unwrap_or(0);
         if let Some(files)=group.get("files").and_then(Value::as_array) {
             for file in files {
                 let path=file.get("filename").or_else(||file.get("path")).and_then(Value::as_str).unwrap_or("").to_owned();
                 if path.is_empty(){continue;}
-                out.push(SearchHit{user:user.clone(),path,size:file.get("size").and_then(Value::as_u64).unwrap_or(0),bitrate:file.get("bitRate").or_else(||file.get("bitrate")).map(display_value).unwrap_or_default(),length:file.get("length").map(display_value).unwrap_or_default()});
+                out.push(SearchHit{user:user.clone(),path,size:file.get("size").and_then(Value::as_u64).unwrap_or(0),upload_speed,bitrate:file.get("bitRate").or_else(||file.get("bitrate")).map(display_value).unwrap_or_default(),length:file.get("length").map(display_value).unwrap_or_default()});
             }
         } else if let Some(path)=group.get("filename").or_else(||group.get("path")).and_then(Value::as_str) {
-            out.push(SearchHit{user,path:path.into(),size:group.get("size").and_then(Value::as_u64).unwrap_or(0),bitrate:String::new(),length:String::new()});
+            out.push(SearchHit{user,path:path.into(),size:group.get("size").and_then(Value::as_u64).unwrap_or(0),upload_speed,bitrate:String::new(),length:String::new()});
         }
     }
+    out.sort_by(|a,b|b.upload_speed.cmp(&a.upload_speed).then_with(||a.user.cmp(&b.user)).then_with(||a.path.cmp(&b.path)));
     out
 }
 fn parse_transfers(v:&Value)->Vec<Transfer>{ values(v).into_iter().map(|x|Transfer{user:x.get("username").or_else(||x.get("user")).and_then(Value::as_str).unwrap_or("?").into(),path:x.get("filename").or_else(||x.get("path")).and_then(Value::as_str).unwrap_or("?").into(),size:x.get("size").and_then(Value::as_u64).unwrap_or(0),state:x.get("state").or_else(||x.get("status")).map(display_value).unwrap_or_else(||"Queued".into()),percent:x.get("percentComplete").or_else(||x.get("percent")).map(display_value).unwrap_or_default()}).collect() }
 fn display_value(v:&Value)->String { v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string()) }
 fn human_size(n:u64)->String { if n==0{return "—".into()} let units=["B","KiB","MiB","GiB","TiB"]; let mut x=n as f64; let mut i=0; while x>=1024. && i<units.len()-1 {x/=1024.;i+=1} format!("{x:.1} {}",units[i]) }
+fn human_speed(n:u64)->String { if n==0{return "—".into()} let units=["B/s","KiB/s","MiB/s","GiB/s"]; let mut x=n as f64; let mut i=0; while x>=1024. && i<units.len()-1{x/=1024.;i+=1} format!("{x:.1} {}",units[i]) }
 fn centered(area:Rect,w:u16,h:u16)->Rect { Rect{x:area.x.saturating_add(area.width.saturating_sub(w)/2),y:area.y.saturating_add(area.height.saturating_sub(h)/2),width:w.min(area.width),height:h.min(area.height)} }
 fn draw(f:&mut Frame,app:&App) {
     let chunks=Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(3),Constraint::Min(5),Constraint::Length(2)]).split(f.area());
@@ -356,9 +359,9 @@ fn draw_setup(f:&mut Frame,app:&App,area:Rect) {
 fn draw_search(f:&mut Frame,app:&App,area:Rect) {
     let rows=Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(3),Constraint::Min(3)]).split(area);
     f.render_widget(Paragraph::new(format!(" {}",app.input)).style(Style::default().fg(Color::White)).block(Block::default().borders(Borders::ALL).title(" Search Soulseek · press Enter ")),rows[0]);
-    let header=Row::new(["Sel","User","File","Size","Bitrate","Length"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
-    let data=app.hits.iter().enumerate().map(|(i,h)|Row::new(vec![Cell::from(if app.selected_results.contains(&i){"●"}else{" "}),Cell::from(h.user.clone()),Cell::from(h.path.clone()),Cell::from(human_size(h.size)),Cell::from(h.bitrate.clone()),Cell::from(h.length.clone())]));
-    let widths=[Constraint::Length(4),Constraint::Length(18),Constraint::Min(24),Constraint::Length(10),Constraint::Length(10),Constraint::Length(8)];
+    let header=Row::new(["Sel","User","File","Size","Peer speed","Bitrate","Length"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+    let data=app.hits.iter().enumerate().map(|(i,h)|Row::new(vec![Cell::from(if app.selected_results.contains(&i){"●"}else{" "}),Cell::from(h.user.clone()),Cell::from(h.path.clone()),Cell::from(human_size(h.size)),Cell::from(human_speed(h.upload_speed)),Cell::from(h.bitrate.clone()),Cell::from(h.length.clone())]));
+    let widths=[Constraint::Length(4),Constraint::Length(18),Constraint::Min(24),Constraint::Length(10),Constraint::Length(12),Constraint::Length(10),Constraint::Length(8)];
     let t=Table::new(data,widths).header(header).row_highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White)).block(Block::default().borders(Borders::ALL).title(format!(" Results ({}) ",app.hits.len())));
     let mut state=ratatui::widgets::TableState::default(); if !app.hits.is_empty(){state.select(Some(app.selected.min(app.hits.len()-1)));} f.render_stateful_widget(t,rows[1],&mut state);
 }

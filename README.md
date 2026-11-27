@@ -45,7 +45,7 @@ seekertui creates and reads `config.json` automatically. It stores the slskd URL
 | --- | --- |
 | `/` | Focus the search field |
 | Type, then `Enter` | Search Soulseek |
-| `↑` / `↓` | Select a result |
+| `↑` / `↓` | Select a result (ranked by peer upload speed) |
 | `Space` | Mark/unmark a result for batch queueing |
 | `a` | Mark all visible results |
 | `Enter` | Search, or queue marked results/current result |
