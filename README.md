@@ -52,6 +52,8 @@ seekertui creates and reads `config.json` automatically. It stores the slskd URL
 | `f` | Queue visible matches in the selected peer folder |
 | `I` in Search / `i` in Transfers | Add the selected peer to the ignore list |
 | `Enter` in Downloads/Uploads | Expand/collapse a selected transfer folder |
+| `r` in Downloads | Retry the selected file or folder (successful files are skipped) |
+| `R` in Downloads/Uploads | Refresh transfers |
 | `x` / `Delete` | Cancel selected transfer or all files in a selected folder |
 | `C` then `y` | Cancel and remove every tracked download (`Esc` cancels confirmation) |
 | `x` / `Delete` in Ignore | Remove the selected peer from the ignore list |

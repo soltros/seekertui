@@ -217,6 +217,31 @@ impl App {
         let username=self.config.ignored_users.remove(self.ignore_selected);self.ignore_selected=self.ignore_selected.min(self.config.ignored_users.len().saturating_sub(1));
         self.status=match save_config(&self.config){Ok(())=>format!("Removed {username} from the ignore list"),Err(e)=>format!("Removed {username} for this session, but could not save config: {e}")};
     }
+    async fn retry_selected_download(&mut self){
+        let display=transfer_display_rows(&self.downloads,&self.expanded_transfer_folders);
+        let Some(row)=display.get(self.transfer_selected).cloned() else{self.status="No download selected".into();return};
+        let indices=match row{TransferDisplayRow::Folder{files,..}=>files,TransferDisplayRow::File(i)=>vec![i]};
+        let candidates:Vec<Transfer>=indices.into_iter().filter_map(|i|self.downloads.get(i).cloned()).filter(|t|!transfer_succeeded(&t.state)).collect();
+        if candidates.is_empty(){self.status="Nothing to retry in this selection".into();return;}
+        let mut retry=std::collections::BTreeMap::<String,Vec<Value>>::new();let mut errors=Vec::new();
+        for transfer in &candidates {
+            if transfer.id.is_empty(){errors.push(format!("{} has no transfer ID",transfer.path));continue;}
+            let path=format!("/transfers/downloads/{}/{}?remove=true",url_encode(&transfer.user),url_encode(&transfer.id));
+            match self.request(reqwest::Method::DELETE,&path,None).await {
+                Ok(_)=>retry.entry(transfer.user.clone()).or_default().push(json!({"filename":transfer.path,"size":transfer.size})),
+                Err(e)=>errors.push(format!("{}: {e}",transfer.path)),
+            }
+        }
+        let mut queued=0usize;
+        for (user,files) in retry {
+            let count=files.len();
+            match self.request(reqwest::Method::POST,&format!("/transfers/downloads/{}",url_encode(&user)),Some(json!(files))).await {
+                Ok(_)=>queued+=count,Err(e)=>errors.push(format!("{user}: {e}")),
+            }
+        }
+        if queued>0{self.load_transfers(false).await;self.last_transfer_refresh=Instant::now();}
+        self.status=if errors.is_empty(){format!("Re-queued {queued} download(s)")}else{format!("Re-queued {queued}/{}; {} issue(s): {}",candidates.len(),errors.len(),errors.into_iter().take(2).collect::<Vec<_>>().join("; "))};
+    }
     async fn clear_download_queue(&mut self) {
         let transfers=self.downloads.clone();
         if transfers.is_empty(){self.confirm_clear=false;self.status="Download queue is already empty".into();return;}
@@ -409,6 +434,7 @@ fn parse_transfers(v:&Value)->Vec<Transfer>{
     let mut out=Vec::new();if let Some(items)=v.as_array(){for item in items{visit(item,"?",&mut out)}}else{visit(v,"?",&mut out)}out
 }
 fn display_value(v:&Value)->String { v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string()) }
+fn transfer_succeeded(state:&str)->bool{let s=state.to_ascii_lowercase();s.contains("complete")&&s.contains("succeed")}
 fn human_size(n:u64)->String { if n==0{return "—".into()} let units=["B","KiB","MiB","GiB","TiB"]; let mut x=n as f64; let mut i=0; while x>=1024. && i<units.len()-1 {x/=1024.;i+=1} format!("{x:.1} {}",units[i]) }
 fn human_speed(n:u64)->String { if n==0{return "—".into()} let units=["B/s","KiB/s","MiB/s","GiB/s"]; let mut x=n as f64; let mut i=0; while x>=1024. && i<units.len()-1{x/=1024.;i+=1} format!("{x:.1} {}",units[i]) }
 fn transfer_folder_key(user:&str,folder:&str)->String{format!("{user}\u{1f}{folder}")}
@@ -438,12 +464,12 @@ fn draw(f:&mut Frame,app:&App) {
         Tab::Ignore=>draw_ignore(f,app,chunks[1]),
     }
     let state=if app.busy{"working"}else if app.connected{"online"}else{"offline"};
-    let action=if app.tab==Tab::Search{"[Enter] search / queue  [I] ignore peer  [Space] mark  [a] all  [f] queue folder"}else if app.tab==Tab::Downloads{"[Enter] expand/collapse  [i] ignore peer  [x] remove  [C] clear queue"}else if app.tab==Tab::Uploads{"[Enter] expand/collapse  [i] ignore peer  [x] cancel"}else if app.tab==Tab::Ignore{"[x] unignore selected"}else{"[Enter] select"};
+    let action=if app.tab==Tab::Search{"[Enter] search / queue  [I] ignore peer  [Space] mark  [a] all  [f] queue folder"}else if app.tab==Tab::Downloads{"[Enter] expand/collapse  [r] retry  [i] ignore  [x] remove  [C] clear"}else if app.tab==Tab::Uploads{"[Enter] expand/collapse  [i] ignore peer  [x] cancel"}else if app.tab==Tab::Ignore{"[x] unignore selected"}else{"[Enter] select"};
     let sections=if app.connected{"[1-5] sections"}else{"[1-6] sections"};
-    let refresh_key=if app.tab==Tab::Search{"[r] text"}else{"[r] refresh"};
+    let refresh_key=if app.tab==Tab::Search{"[r] text"}else if app.tab==Tab::Downloads{"[R] refresh"}else{"[r] refresh"};
     let quit_hint=if app.tab==Tab::Search{"[Ctrl+C] quit"}else{"[q] quit"};
     let footer=Line::from(vec![Span::styled(format!(" ● {state} "),Style::default().fg(if app.connected{ACCENT}else{Color::Rgb(245,120,120)}).add_modifier(Modifier::BOLD)),Span::styled(format!("{}   {sections}  [/] search  {action}  {refresh_key}  [mouse] click / wheel  [?] help  {quit_hint}",app.status),Style::default().fg(MUTED))]); f.render_widget(Paragraph::new(footer).style(Style::default().bg(BG)),chunks[2]);
-    if app.help {let area=centered(f.area(),78,24); f.render_widget(Clear,area); f.render_widget(Paragraph::new("Keyboard and mouse\n\nTab or click the top bar   Switch section\n/ or click search field     Edit search\nEnter                       Search / queue checked results\nSpace                       Check or uncheck selected result\na                           Check all results\nf                           Queue visible matches in folder\nI / i                       Ignore selected search peer / transfer peer\n↑ / ↓ or wheel              Move through rows\nClick a folder              Expand or collapse it\nDouble-click a result       Queue it\nRight-click a transfer      Cancel and remove it\nx / Delete                  Remove transfer / unignore user\nC                           Clear download queue (confirm with y)\nEsc                         Clear input / dismiss dialog\n?                           Toggle help\nCtrl+C                      Quit\n\nIgnored users are stored locally and filtered from search results.").style(Style::default().bg(PANEL).fg(TEXT)).block(panel(" HELP ")).wrap(Wrap{trim:false}),area);}
+    if app.help {let area=centered(f.area(),78,24); f.render_widget(Clear,area); f.render_widget(Paragraph::new("Keyboard and mouse\n\nTab or click the top bar   Switch section\n/ or click search field     Edit search\nEnter                       Search / queue checked results\nSpace                       Check or uncheck selected result\na                           Check all results\nf                           Queue visible matches in folder\nr                           Retry selected download / folder\nI / i                       Ignore selected search peer / transfer peer\n↑ / ↓ or wheel              Move through rows\nClick a folder              Expand or collapse it\nDouble-click a result       Queue it\nRight-click a transfer      Cancel and remove it\nx / Delete                  Remove transfer / unignore user\nC                           Clear download queue (confirm with y)\nEsc                         Clear input / dismiss dialog\n?                           Toggle help\nCtrl+C                      Quit\n\nIgnored users are stored locally and filtered from search results.").style(Style::default().bg(PANEL).fg(TEXT)).block(panel(" HELP ")).wrap(Wrap{trim:false}),area);}
     if app.confirm_clear {let area=centered(f.area(),58,7);f.render_widget(Clear,area);f.render_widget(Paragraph::new("Cancel and remove every tracked download?\n\n[y] confirm     [n] / [Esc] keep queue").style(Style::default().bg(PANEL).fg(TEXT)).block(panel(" CLEAR DOWNLOAD QUEUE ")).alignment(ratatui::layout::Alignment::Center),area);}
 }
 fn draw_setup(f:&mut Frame,app:&App,area:Rect) {
@@ -564,6 +590,8 @@ async fn run(t:&mut Terminal<CrosstermBackend<io::Stdout>>,app:&mut App)->Result
                 KeyCode::Char('/') if app.tab!=Tab::Setup=>{app.tab=Tab::Search;},
                 KeyCode::Char('1') if app.connected=>app.tab=Tab::Search,KeyCode::Char('2') if app.connected=>app.tab=Tab::Downloads,KeyCode::Char('3') if app.connected=>app.tab=Tab::Uploads,KeyCode::Char('4') if app.connected=>app.tab=Tab::Shares,KeyCode::Char('5') if app.connected=>app.tab=Tab::Ignore,
                 KeyCode::Char('1') if app.tab!=Tab::Setup && !app.connected=>app.tab=Tab::Setup,KeyCode::Char('2') if app.tab!=Tab::Setup=>app.tab=Tab::Search,KeyCode::Char('3') if app.tab!=Tab::Setup=>app.tab=Tab::Downloads,KeyCode::Char('4') if app.tab!=Tab::Setup=>app.tab=Tab::Uploads,KeyCode::Char('5') if app.tab!=Tab::Setup && !app.connected=>app.tab=Tab::Shares,KeyCode::Char('6') if app.tab!=Tab::Setup && !app.connected=>app.tab=Tab::Ignore,
+                KeyCode::Char('r') if app.tab==Tab::Downloads=>app.retry_selected_download().await,
+                KeyCode::Char('R') if matches!(app.tab,Tab::Downloads|Tab::Uploads)=>app.refresh().await,
                 KeyCode::Char('r') if app.tab!=Tab::Setup && app.tab!=Tab::Search=>app.refresh().await,
                 KeyCode::Char(' ') if app.tab==Tab::Search && !app.hits.is_empty()=>{if !app.selected_results.insert(app.selected){app.selected_results.remove(&app.selected);}},
                 KeyCode::Char('a') if app.tab==Tab::Search && !app.hits.is_empty()=>app.selected_results=(0..app.hits.len()).collect(),
