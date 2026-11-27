@@ -37,6 +37,8 @@ impl Default for Config {
 struct SearchHit { user: String, path: String, size: u64, upload_speed: u64, bitrate: String, length: String }
 #[derive(Clone)]
 struct Transfer { id: String, user: String, path: String, size: u64, speed: u64, state: String, percent: String }
+#[derive(Clone)]
+enum TransferDisplayRow { Folder { key:String, user:String, folder:String, files:Vec<usize> }, File(usize) }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab { Setup, Search, Downloads, Uploads, Shares }
@@ -47,6 +49,7 @@ struct App {
     search_task: Option<tokio::task::JoinHandle<Result<(String, Vec<SearchHit>)>>>,
     selected_results: BTreeSet<usize>,
     transfer_selected: usize,
+    expanded_transfer_folders: BTreeSet<String>,
     last_mouse_click: Option<(Instant, u16, u16)>,
     confirm_clear: bool,
     last_transfer_refresh: Instant,
@@ -129,15 +132,27 @@ impl App {
         if hits.is_empty(){return;}
         let mut groups:std::collections::BTreeMap<String,Vec<Value>>=std::collections::BTreeMap::new();
         for hit in &hits {groups.entry(hit.user.clone()).or_default().push(json!({"filename":hit.path,"size":hit.size}));}
-        let total=hits.len();let mut queued=0usize;let mut errors=Vec::new();
+        let total=hits.len();let expected:Vec<(String,String)>=hits.iter().map(|h|(h.user.clone(),h.path.clone())).collect();let mut queued=0usize;let mut errors=Vec::new();
         for (user,files) in groups {
             match self.request(reqwest::Method::POST,&format!("/transfers/downloads/{}",url_encode(&user)),Some(json!(files))).await {
                 Ok(_)=>queued+=files.len(),Err(e)=>errors.push(format!("{user}: {e}")),
             }
         }
         self.selected_results.clear();
-        self.status=if errors.is_empty(){format!("Queued {queued} file(s); showing Downloads")}else{format!("Queued {queued}/{total}; {}",errors.join("; "))};
-        if queued>0 {self.load_transfers(false).await;self.last_transfer_refresh=Instant::now();self.transfer_selected=0;self.tab=Tab::Downloads;}
+        if queued>0 {
+            let mut visible=0usize;let mut list_ok=false;
+            for attempt in 0..4 {
+                list_ok=self.load_transfers(false).await;
+                if !list_ok {break;}
+                visible=expected.iter().filter(|(user,path)|self.downloads.iter().any(|t|&t.user==user&&&t.path==path)).count();
+                if visible>=queued {break;}
+                if attempt<3 {tokio::time::sleep(Duration::from_millis(350)).await;}
+            }
+            if list_ok && visible>=queued {self.status=if errors.is_empty(){format!("slskd lists {visible}/{total} queued files")}else{format!("slskd lists {visible}/{total}; some requests failed: {}",errors.join("; "))};}
+            else if list_ok {self.status=format!("slskd accepted {queued}/{total}, but its Downloads list only shows {visible}; check slskd's transfer/server status");}
+            else {self.status=format!("slskd accepted {queued}/{total}, but the Downloads list could not be verified: {}",self.status);}
+            self.last_transfer_refresh=Instant::now();self.transfer_selected=0;self.tab=Tab::Downloads;
+        } else {self.status=if errors.is_empty(){"No files were queued".into()}else{format!("Queued 0/{total}; {}",errors.join("; "))};}
     }
     async fn download_folder(&mut self) {
         let Some(hit)=self.hits.get(self.selected) else{return};
@@ -150,7 +165,7 @@ impl App {
     async fn load_transfers(&mut self, upload: bool) -> bool {
         let path = if upload { "/transfers/uploads" } else { "/transfers/downloads" };
         let ok=match self.request(reqwest::Method::GET, path, None).await {
-            Ok(v) => { let rows = parse_transfers(&v); if upload {self.uploads=rows;self.transfer_selected=self.transfer_selected.min(self.uploads.len().saturating_sub(1));} else {self.downloads=rows;self.transfer_selected=self.transfer_selected.min(self.downloads.len().saturating_sub(1));} true }
+            Ok(v) => { let rows = parse_transfers(&v); if upload {self.uploads=rows;let visible=transfer_display_rows(&self.uploads,&self.expanded_transfer_folders).len();self.transfer_selected=self.transfer_selected.min(visible.saturating_sub(1));} else {self.downloads=rows;let visible=transfer_display_rows(&self.downloads,&self.expanded_transfer_folders).len();self.transfer_selected=self.transfer_selected.min(visible.saturating_sub(1));} true }
             Err(e) => {self.status = format!("Transfer list unavailable: {e}");false}
         };
         self.last_transfer_refresh=Instant::now();
@@ -159,14 +174,28 @@ impl App {
     async fn remove_selected_transfer(&mut self) {
         let upload=self.tab==Tab::Uploads;
         let rows=if upload{&self.uploads}else{&self.downloads};
-        let Some(transfer)=rows.get(self.transfer_selected).cloned() else {self.status="No transfer selected".into();return};
-        if transfer.id.is_empty(){self.status="slskd did not provide a transfer ID; cannot cancel this row".into();return;}
+        let display=transfer_display_rows(rows,&self.expanded_transfer_folders);
+        let Some(row)=display.get(self.transfer_selected).cloned() else {self.status="No transfer selected".into();return};
+        let indices=match row {TransferDisplayRow::Folder{files,..}=>files,TransferDisplayRow::File(i)=>vec![i]};
         let direction=if upload{"uploads"}else{"downloads"};
-        let path=format!("/transfers/{direction}/{}/{}?remove=true",url_encode(&transfer.user),url_encode(&transfer.id));
-        match self.request(reqwest::Method::DELETE,&path,None).await {
-            Ok(_)=>{self.status=format!("Removed {}",transfer.path);self.load_transfers(upload).await;}
-            Err(e)=>self.status=format!("Could not remove transfer: {e}"),
+        let mut removed=0usize;let mut errors=Vec::new();
+        for index in indices {
+            let Some(transfer)=rows.get(index) else{continue};
+            if transfer.id.is_empty(){errors.push(format!("{} has no transfer ID",transfer.path));continue;}
+            let path=format!("/transfers/{direction}/{}/{}?remove=true",url_encode(&transfer.user),url_encode(&transfer.id));
+            match self.request(reqwest::Method::DELETE,&path,None).await {Ok(_)=>removed+=1,Err(e)=>errors.push(e.to_string())}
         }
+        if removed>0{self.load_transfers(upload).await;}
+        self.status=if errors.is_empty(){format!("Removed {removed} transfer(s)")}else{format!("Removed {removed}; {} failed: {}",errors.len(),errors.into_iter().take(2).collect::<Vec<_>>().join("; "))};
+    }
+    fn toggle_transfer_folder(&mut self) {
+        let rows=if self.tab==Tab::Uploads{&self.uploads}else{&self.downloads};
+        let display=transfer_display_rows(rows,&self.expanded_transfer_folders);
+        let Some(row)=display.get(self.transfer_selected) else{return};
+        let key=match row {TransferDisplayRow::Folder{key,..}=>key.clone(),TransferDisplayRow::File(i)=>transfer_folder_key(&rows[*i].user,remote_parent(&rows[*i].path))};
+        if self.expanded_transfer_folders.remove(&key){self.status="Folder collapsed".into();}else{self.expanded_transfer_folders.insert(key);self.status="Folder expanded".into();}
+        let rows=if self.tab==Tab::Uploads{&self.uploads}else{&self.downloads};
+        self.transfer_selected=self.transfer_selected.min(transfer_display_rows(rows,&self.expanded_transfer_folders).len().saturating_sub(1));
     }
     async fn clear_download_queue(&mut self) {
         let transfers=self.downloads.clone();
@@ -362,6 +391,17 @@ fn parse_transfers(v:&Value)->Vec<Transfer>{
 fn display_value(v:&Value)->String { v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string()) }
 fn human_size(n:u64)->String { if n==0{return "—".into()} let units=["B","KiB","MiB","GiB","TiB"]; let mut x=n as f64; let mut i=0; while x>=1024. && i<units.len()-1 {x/=1024.;i+=1} format!("{x:.1} {}",units[i]) }
 fn human_speed(n:u64)->String { if n==0{return "—".into()} let units=["B/s","KiB/s","MiB/s","GiB/s"]; let mut x=n as f64; let mut i=0; while x>=1024. && i<units.len()-1{x/=1024.;i+=1} format!("{x:.1} {}",units[i]) }
+fn transfer_folder_key(user:&str,folder:&str)->String{format!("{user}\u{1f}{folder}")}
+fn transfer_display_rows(rows:&[Transfer],expanded:&BTreeSet<String>)->Vec<TransferDisplayRow>{
+    let mut groups:std::collections::BTreeMap<(String,String),Vec<usize>>=std::collections::BTreeMap::new();
+    for (i,t) in rows.iter().enumerate(){groups.entry((t.user.clone(),remote_parent(&t.path).to_owned())).or_default().push(i);}
+    let mut out=Vec::new();
+    for ((user,folder),mut files) in groups {files.sort_by(|a,b|rows[*a].path.cmp(&rows[*b].path));let key=transfer_folder_key(&user,&folder);out.push(TransferDisplayRow::Folder{key:key.clone(),user,folder,files:files.clone()});if expanded.contains(&key){out.extend(files.into_iter().map(TransferDisplayRow::File));}}
+    out
+}
+fn percent_value(s:&str)->f64{s.trim().trim_end_matches('%').parse::<f64>().unwrap_or(0.0).clamp(0.0,100.0)}
+fn progress_text(percent:f64,width:usize)->String{let filled=((percent/100.0)*width as f64).round() as usize;format!("{}{} {:>3.0}%","█".repeat(filled.min(width)),"░".repeat(width.saturating_sub(filled)),percent)}
+fn file_leaf(path:&str)->&str{path.rsplit(['/','\\']).next().unwrap_or(path)}
 fn centered(area:Rect,w:u16,h:u16)->Rect { Rect{x:area.x.saturating_add(area.width.saturating_sub(w)/2),y:area.y.saturating_add(area.height.saturating_sub(h)/2),width:w.min(area.width),height:h.min(area.height)} }
 fn draw(f:&mut Frame,app:&App) {
     f.render_widget(Block::default().style(Style::default().bg(BG).fg(TEXT)),f.area());
@@ -372,17 +412,17 @@ fn draw(f:&mut Frame,app:&App) {
     match app.tab {
         Tab::Setup=>draw_setup(f,app,chunks[1]),
         Tab::Search=>draw_search(f,app,chunks[1]),
-        Tab::Downloads=>draw_transfers(f,&app.downloads,"Downloads",chunks[1],app.transfer_selected),
-        Tab::Uploads=>draw_transfers(f,&app.uploads,"Uploads",chunks[1],app.transfer_selected),
+        Tab::Downloads=>draw_transfers(f,app,false,"Downloads",chunks[1]),
+        Tab::Uploads=>draw_transfers(f,app,true,"Uploads",chunks[1]),
         Tab::Shares=>{let text=vec![Line::from(Span::styled("Your shared folders",Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),Line::from("Configured and served by slskd."),Line::from("Choose shared roots in the Setup flow or slskd configuration."),Line::from("No chat, rooms, messages, or user browsing.")]; f.render_widget(Paragraph::new(text).style(Style::default().fg(TEXT).bg(PANEL)).block(panel(" SHARES ")).wrap(Wrap{trim:true}),chunks[1]);}
     }
     let state=if app.busy{"working"}else if app.connected{"online"}else{"offline"};
-    let action=if app.tab==Tab::Search{"[Enter] search / queue  [Space] mark  [a] all  [f] queue folder"}else if app.tab==Tab::Downloads{"[x] remove selected  [C] clear queue"}else if app.tab==Tab::Uploads{"[x] cancel selected"}else{"[Enter] select"};
+    let action=if app.tab==Tab::Search{"[Enter] search / queue  [Space] mark  [a] all  [f] queue folder"}else if app.tab==Tab::Downloads{"[Enter] expand/collapse  [x] remove  [C] clear queue"}else if app.tab==Tab::Uploads{"[Enter] expand/collapse  [x] cancel"}else{"[Enter] select"};
     let sections=if app.connected{"[1-4] sections"}else{"[1-5] sections"};
     let refresh_key=if app.tab==Tab::Search{"[r] text"}else{"[r] refresh"};
     let quit_hint=if app.tab==Tab::Search{"[Ctrl+C] quit"}else{"[q] quit"};
     let footer=Line::from(vec![Span::styled(format!(" ● {state} "),Style::default().fg(if app.connected{ACCENT}else{Color::Rgb(245,120,120)}).add_modifier(Modifier::BOLD)),Span::styled(format!("{}   {sections}  [/] search  {action}  {refresh_key}  [mouse] click / wheel  [?] help  {quit_hint}",app.status),Style::default().fg(MUTED))]); f.render_widget(Paragraph::new(footer).style(Style::default().bg(BG)),chunks[2]);
-    if app.help {let area=centered(f.area(),76,22); f.render_widget(Clear,area); f.render_widget(Paragraph::new("Keyboard and mouse\n\nTab or click the top bar   Switch section\n/ or click search field     Edit search\nEnter                       Search / queue checked results\nSpace                       Check or uncheck selected result\na                           Check all results\nf                           Queue visible matches in folder\n↑ / ↓ or wheel              Move through rows\nClick a row                 Select it\nDouble-click a result       Queue it\nRight-click a transfer      Cancel and remove it\nx / Delete                  Cancel and remove selected transfer\nC                           Clear download queue (confirm with y)\nEsc                         Clear input / dismiss dialog\n?                           Toggle help\nCtrl+C                      Quit\n\nThe interface has no social features.").style(Style::default().bg(PANEL).fg(TEXT)).block(panel(" HELP ")).wrap(Wrap{trim:false}),area);}
+    if app.help {let area=centered(f.area(),76,22); f.render_widget(Clear,area); f.render_widget(Paragraph::new("Keyboard and mouse\n\nTab or click the top bar   Switch section\n/ or click search field     Edit search\nEnter                       Search / queue checked results\nSpace                       Check or uncheck selected result\na                           Check all results\nf                           Queue visible matches in folder\n↑ / ↓ or wheel              Move through rows\nClick a folder              Expand or collapse it\nDouble-click a result       Queue it\nRight-click a transfer      Cancel and remove it\nx / Delete                  Cancel selected file or folder\nC                           Clear download queue (confirm with y)\nEsc                         Clear input / dismiss dialog\n?                           Toggle help\nCtrl+C                      Quit\n\nThe interface has no social features.").style(Style::default().bg(PANEL).fg(TEXT)).block(panel(" HELP ")).wrap(Wrap{trim:false}),area);}
     if app.confirm_clear {let area=centered(f.area(),58,7);f.render_widget(Clear,area);f.render_widget(Paragraph::new("Cancel and remove every tracked download?\n\n[y] confirm     [n] / [Esc] keep queue").style(Style::default().bg(PANEL).fg(TEXT)).block(panel(" CLEAR DOWNLOAD QUEUE ")).alignment(ratatui::layout::Alignment::Center),area);}
 }
 fn draw_setup(f:&mut Frame,app:&App,area:Rect) {
@@ -423,12 +463,27 @@ fn draw_search(f:&mut Frame,app:&App,area:Rect) {
     let t=Table::new(data,widths).header(header).style(Style::default().bg(PANEL).fg(TEXT)).row_highlight_style(Style::default().bg(SELECTED_BG).fg(Color::White).add_modifier(Modifier::BOLD)).block(panel(&title));
     let mut state=ratatui::widgets::TableState::default(); if !app.hits.is_empty(){state.select(Some(app.selected.min(app.hits.len()-1)));} f.render_stateful_widget(t,rows[1],&mut state);
 }
-fn draw_transfers(f:&mut Frame,rows:&[Transfer],title:&str,area:Rect,selected:usize) {
-    let header=Row::new(["User","File","Size","Speed","State","Progress"]).style(Style::default().fg(ACCENT).bg(PANEL_ALT).add_modifier(Modifier::BOLD));
-    let data=rows.iter().map(|t|Row::new(vec![Cell::from(t.user.clone()),Cell::from(t.path.clone()),Cell::from(human_size(t.size)),Cell::from(Span::styled(human_speed(t.speed),Style::default().fg(ACCENT_ALT))),Cell::from(t.state.clone()),Cell::from(t.percent.clone())]).style(Style::default().fg(TEXT).bg(PANEL)));
-    let panel_title=format!(" {}  ·  {} ",title.to_uppercase(),rows.len());
-    let table=Table::new(data,[Constraint::Length(18),Constraint::Min(20),Constraint::Length(10),Constraint::Length(11),Constraint::Length(18),Constraint::Length(10)]).header(header).style(Style::default().bg(PANEL).fg(TEXT)).row_highlight_style(Style::default().bg(SELECTED_BG).fg(Color::White)).block(panel(&panel_title));
-    let mut state=ratatui::widgets::TableState::default();if !rows.is_empty(){state.select(Some(selected.min(rows.len()-1)));}f.render_stateful_widget(table,area,&mut state);
+fn draw_transfers(f:&mut Frame,app:&App,upload:bool,title:&str,area:Rect) {
+    let rows=if upload{&app.uploads}else{&app.downloads};
+    let display=transfer_display_rows(rows,&app.expanded_transfer_folders);
+    let header=Row::new(["Peer","Folder / file","Size","Speed","State","Progress"]).style(Style::default().fg(ACCENT).bg(PANEL_ALT).add_modifier(Modifier::BOLD));
+    let data=display.iter().map(|row|match row{
+        TransferDisplayRow::Folder{key,user,folder,files}=>{
+            let expanded=app.expanded_transfer_folders.contains(key);let total=files.iter().map(|i|rows[*i].size).sum::<u64>();let speed=files.iter().map(|i|rows[*i].speed).sum::<u64>();
+            let pct=if files.is_empty(){0.0}else{files.iter().map(|i|percent_value(&rows[*i].percent)).sum::<f64>()/files.len() as f64};
+            let mut active=0usize;let mut queued=0usize;let mut failed=0usize;let mut complete=0usize;
+            for i in files{let s=rows[*i].state.to_ascii_lowercase();if s.contains("abort")||s.contains("fail")||s.contains("error"){failed+=1;}else if s.contains("complete")||s.contains("succeed"){complete+=1;}else if s.contains("progress")||s.contains("transferring")||s.contains("initializing"){active+=1;}else if s.contains("queued"){queued+=1;}}
+            let mut states=Vec::new();if active>0{states.push(format!("{active} active"));}if queued>0{states.push(format!("{queued} queued"));}if failed>0{states.push(format!("{failed} failed"));}if complete>0{states.push(format!("{complete} done"));}let state=if states.is_empty(){format!("{} file(s)",files.len())}else{states.join(" · ")};
+            let icon=if expanded{"▾"}else{"▸"};let label=if folder.is_empty(){"(root files)".to_owned()}else{folder.clone()};
+            Row::new(vec![Cell::from(Span::styled(user.clone(),Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),Cell::from(format!("{icon} {label}")),Cell::from(format!("{} · {} files",human_size(total),files.len())),Cell::from(Span::styled(human_speed(speed),Style::default().fg(ACCENT_ALT))),Cell::from(Span::styled(state,Style::default().fg(MUTED))),Cell::from(Span::styled(progress_text(pct,8),Style::default().fg(ACCENT)))]).style(Style::default().bg(PANEL_ALT).fg(TEXT).add_modifier(Modifier::BOLD))
+        }
+        TransferDisplayRow::File(i)=>{let t=&rows[*i];let pct=percent_value(&t.percent);let state_style=if t.state.to_ascii_lowercase().contains("abort")||t.state.to_ascii_lowercase().contains("fail"){Style::default().fg(Color::Rgb(245,120,120))}else if pct>=100.0{Style::default().fg(ACCENT)}else{Style::default().fg(TEXT)};
+            Row::new(vec![Cell::from("  ↳"),Cell::from(format!("  {}",file_leaf(&t.path))),Cell::from(human_size(t.size)),Cell::from(Span::styled(human_speed(t.speed),Style::default().fg(ACCENT_ALT))),Cell::from(Span::styled(t.state.clone(),state_style)),Cell::from(Span::styled(progress_text(pct,8),state_style))]).style(Style::default().fg(TEXT).bg(PANEL))
+        }
+    });
+    let panel_title=format!(" {}  ·  {} files  ·  {} folders ",title.to_uppercase(),rows.len(),display.iter().filter(|r|matches!(r,TransferDisplayRow::Folder{..})).count());
+    let table=Table::new(data,[Constraint::Length(18),Constraint::Min(24),Constraint::Length(21),Constraint::Length(12),Constraint::Length(20),Constraint::Length(15)]).header(header).style(Style::default().bg(PANEL).fg(TEXT)).row_highlight_style(Style::default().bg(SELECTED_BG).fg(Color::White)).block(panel(&panel_title));
+    let mut state=ratatui::widgets::TableState::default();if !display.is_empty(){state.select(Some(app.transfer_selected.min(display.len()-1)));}f.render_stateful_widget(table,area,&mut state);
 }
 
 #[tokio::main]
@@ -446,7 +501,7 @@ async fn main()->Result<()> {
     if config.share_directory.is_empty(){config.share_directory=user_dirs.as_ref().and_then(|u|{let p=u.home_dir().join("Music");p.is_dir().then(||p.to_string_lossy().into_owned())}).unwrap_or_default();}
     if config.download_directory.is_empty(){config.download_directory=user_dirs.as_ref().and_then(|u|u.download_dir().map(|p|p.to_string_lossy().into_owned())).unwrap_or_default();}
     save_config(&config)?;
-    let mut app=App{tab:first,input:String::new(),hits:vec![],downloads:vec![],uploads:vec![],selected:0,selected_results:BTreeSet::new(),transfer_selected:0,last_mouse_click:None,confirm_clear:false,last_transfer_refresh:Instant::now(),status:"Choose local setup or connect to slskd".into(),busy:false,help:false,connected:false,config,client,setup_mode:0,setup_field:0,setup_task:None,search_task:None};
+    let mut app=App{tab:first,input:String::new(),hits:vec![],downloads:vec![],uploads:vec![],selected:0,selected_results:BTreeSet::new(),transfer_selected:0,expanded_transfer_folders:BTreeSet::new(),last_mouse_click:None,confirm_clear:false,last_transfer_refresh:Instant::now(),status:"Choose local setup or connect to slskd".into(),busy:false,help:false,connected:false,config,client,setup_mode:0,setup_field:0,setup_task:None,search_task:None};
     if !app.config.api_key.is_empty() { app.refresh().await; }
     enable_raw_mode()?; let mut stdout=io::stdout(); execute!(stdout,EnterAlternateScreen,EnableMouseCapture)?; let backend=CrosstermBackend::new(stdout); let mut terminal=Terminal::new(backend)?;
     let result=run(&mut terminal,&mut app).await;
@@ -485,8 +540,11 @@ async fn run(t:&mut Terminal<CrosstermBackend<io::Stdout>>,app:&mut App)->Result
                 KeyCode::Char('f') if app.tab==Tab::Search && !app.hits.is_empty()=>app.download_folder().await,
                 KeyCode::Up if app.tab==Tab::Setup=>app.setup_field=app.setup_field.saturating_sub(1),
                 KeyCode::Down if app.tab==Tab::Setup=>app.setup_field=(app.setup_field+1).min(if app.setup_mode==1{1}else if app.setup_mode==2{3}else{0}),
+                KeyCode::Up if matches!(app.tab,Tab::Downloads|Tab::Uploads)=>app.transfer_selected=app.transfer_selected.saturating_sub(1),
+                KeyCode::Down if matches!(app.tab,Tab::Downloads|Tab::Uploads)=>{let rows=if app.tab==Tab::Downloads{&app.downloads}else{&app.uploads};let len=transfer_display_rows(rows,&app.expanded_transfer_folders).len();app.transfer_selected=app.transfer_selected.saturating_add(1).min(len.saturating_sub(1));},
                 KeyCode::Up=>app.selected=app.selected.saturating_sub(1),
                 KeyCode::Down=>app.selected=app.selected.saturating_add(1).min(app.hits.len().saturating_sub(1)),
+                KeyCode::Enter if matches!(app.tab,Tab::Downloads|Tab::Uploads)=>app.toggle_transfer_folder(),
                 KeyCode::Enter if app.tab==Tab::Setup && app.setup_mode==1=>{if let Err(e)=save_config(&app.config){app.status=format!("Could not save settings: {e}")}else{app.status="Settings saved; checking slskd…".into();app.refresh().await;if app.connected{app.tab=Tab::Search;}}},
                 KeyCode::Enter if app.tab==Tab::Setup && app.setup_mode==2 && app.setup_field<3=>app.setup_field+=1,
                 KeyCode::Enter if app.tab==Tab::Setup && app.setup_mode==2=>app.start_local_slskd(),
@@ -509,7 +567,7 @@ async fn handle_mouse(t:&Terminal<CrosstermBackend<io::Stdout>>,app:&mut App,m:M
             let down=m.kind==MouseEventKind::ScrollDown;
             if app.tab==Tab::Setup {let max=if app.setup_mode==1{1}else if app.setup_mode==2{3}else{0};app.setup_field=if down{(app.setup_field+1).min(max)}else{app.setup_field.saturating_sub(1)};}
             else if app.tab==Tab::Search {app.selected=if down{app.selected.saturating_add(1).min(app.hits.len().saturating_sub(1))}else{app.selected.saturating_sub(1)};}
-            else {let len=if app.tab==Tab::Downloads{app.downloads.len()}else{app.uploads.len()};app.transfer_selected=if down{app.transfer_selected.saturating_add(1).min(len.saturating_sub(1))}else{app.transfer_selected.saturating_sub(1)};}
+            else {let rows=if app.tab==Tab::Downloads{&app.downloads}else{&app.uploads};let len=transfer_display_rows(rows,&app.expanded_transfer_folders).len();app.transfer_selected=if down{app.transfer_selected.saturating_add(1).min(len.saturating_sub(1))}else{app.transfer_selected.saturating_sub(1)};}
         }
         MouseEventKind::Down(MouseButton::Left)=>{
             if inside(chunks[0],m.column,m.row){
@@ -529,8 +587,8 @@ async fn handle_mouse(t:&Terminal<CrosstermBackend<io::Stdout>>,app:&mut App,m:M
                     }
                 }
             } else if matches!(app.tab,Tab::Downloads|Tab::Uploads) {
-                let len=if app.tab==Tab::Downloads{app.downloads.len()}else{app.uploads.len()};
-                if inside(chunks[1],m.column,m.row)&&m.row>=chunks[1].y.saturating_add(2){let index=(m.row as usize).saturating_sub(chunks[1].y as usize+2);if index<len{app.transfer_selected=index;}}
+                let rows=if app.tab==Tab::Downloads{&app.downloads}else{&app.uploads};let display=transfer_display_rows(rows,&app.expanded_transfer_folders);
+                if inside(chunks[1],m.column,m.row)&&m.row>=chunks[1].y.saturating_add(2){let index=(m.row as usize).saturating_sub(chunks[1].y as usize+2);if index<display.len(){app.transfer_selected=index;if matches!(display[index],TransferDisplayRow::Folder{..}){app.toggle_transfer_folder();}}}
             } else if app.tab==Tab::Setup && app.setup_mode==0 {
                 if m.row<=chunks[1].y.saturating_add(4){app.setup_mode=2;app.setup_field=0;}else{app.setup_mode=1;app.setup_field=0;}
             } else if app.tab==Tab::Setup && app.setup_mode!=0 {
@@ -539,8 +597,8 @@ async fn handle_mouse(t:&Terminal<CrosstermBackend<io::Stdout>>,app:&mut App,m:M
             }
         }
         MouseEventKind::Down(MouseButton::Right) if matches!(app.tab,Tab::Downloads|Tab::Uploads)=>{
-            let rows=if app.tab==Tab::Downloads{&app.downloads}else{&app.uploads};
-            if inside(chunks[1],m.column,m.row)&&m.row>=chunks[1].y.saturating_add(2){let index=(m.row as usize).saturating_sub(chunks[1].y as usize+2);if index<rows.len(){app.transfer_selected=index;app.remove_selected_transfer().await;}}
+            let rows=if app.tab==Tab::Downloads{&app.downloads}else{&app.uploads};let display=transfer_display_rows(rows,&app.expanded_transfer_folders);
+            if inside(chunks[1],m.column,m.row)&&m.row>=chunks[1].y.saturating_add(2){let index=(m.row as usize).saturating_sub(chunks[1].y as usize+2);if index<display.len(){app.transfer_selected=index;if matches!(display[index],TransferDisplayRow::Folder{..}){app.toggle_transfer_folder();}else{app.remove_selected_transfer().await;}}}
         }
         _=>{}
     }
