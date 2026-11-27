@@ -55,7 +55,7 @@ seekertui creates and reads `config.json` automatically. It stores the slskd URL
 | `r` in Downloads | Retry the selected file or folder (successful files are skipped) |
 | `R` in Downloads/Uploads | Refresh transfers |
 | `x` / `Delete` | Cancel selected transfer or all files in a selected folder |
-| `C` then `y` | Cancel and remove every tracked download (`Esc` cancels confirmation) |
+| `C` | Clear completed downloads only |
 | `x` / `Delete` in Ignore | Remove the selected peer from the ignore list |
 | `1`–`5` / `Tab` | Switch sections while connected; `1`–`6` in Setup mode |
 | `r` | Refresh outside Search; in Search it types `r` |
