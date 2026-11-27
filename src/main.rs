@@ -136,8 +136,8 @@ impl App {
             }
         }
         self.selected_results.clear();
-        self.status=if errors.is_empty(){format!("Queued {queued} file(s)")}else{format!("Queued {queued}/{total}; {}",errors.join("; "))};
-        if queued>0 {self.load_transfers(false).await;self.last_transfer_refresh=Instant::now();}
+        self.status=if errors.is_empty(){format!("Queued {queued} file(s); showing Downloads")}else{format!("Queued {queued}/{total}; {}",errors.join("; "))};
+        if queued>0 {self.load_transfers(false).await;self.last_transfer_refresh=Instant::now();self.transfer_selected=0;self.tab=Tab::Downloads;}
     }
     async fn download_folder(&mut self) {
         let Some(hit)=self.hits.get(self.selected) else{return};
